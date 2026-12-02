@@ -11,12 +11,22 @@ Northbound table that programs it, then in the Southbound datapath.
   atlas_route_table       -> atlas route_table.list, each active prefix on
                              that VPC router in Logical_Router_Static_Route.
                              SB has the VPC router datapath.
-  layer2_stretch          -> atlas layer2_stretch.list, an NB switch or port
-                             whose name contains the uuid, an SB datapath or
-                             port binding that contains it
-  bgp_session             -> atlas bgp_session.list, an NB router or route
-                             external_id that contains the uuid, and the SB
-                             datapath for that router
+  layer2_stretch          -> atlas layer2_stretch.list, the local subnet's
+                             Logical_Switch and a localnet or l2gateway port,
+                             the SB datapath for that switch, and a vxlan
+                             interface with that VNI on the local gateway
+  bgp_session             -> atlas bgp_session.list. A received prefix is a
+                             static route on the VPC router or a Southbound
+                             Learned_Route. Several nexthops for one prefix
+                             are ECMP, not extra misses. The active speaker
+                             must be one of the candidate nodes. A second
+                             hot-standby node is not required.
+  vpn_gateway             -> every local VM (VPN, VTEP, BGP) is logged into
+                             as vyos. Its interfaces and routes are compared
+                             with the VPC router in Northbound and the VPC
+                             datapath in Southbound.
+  no-NAT external         -> a VPC may attach at most four external networks
+                             whose NAT flag is off.
 
 Redirect chassis: each external gateway port on
 gw-scale-out-router_nat_<vpc> selects options:redirect-chassis. That value
@@ -55,6 +65,8 @@ run. Exit 0 when nothing is missing.
 from __future__ import print_function
 
 import argparse
+import csv
+import io
 import json
 import logging
 import os
@@ -1406,6 +1418,30 @@ def collect(timeout):
             "sb_port",
             lambda: ovn_csv("sb", "logical_port,external_ids", "Port_Binding", timeout),
             "")
+    gateways = grab(
+        "idf_gw", lambda: idf_entities("vpn_gateway", timeout), [])
+    ls_ports = ""
+    lsp_text = ""
+    if stretches:
+        ls_ports = grab(
+            "nb_ls_ports",
+            lambda: ovn_csv("nb", "_uuid,name,ports", "Logical_Switch", timeout),
+            "")
+        lsp_text = grab(
+            "nb_lsp_type",
+            lambda: ovn_csv(
+                "nb", "_uuid,name,type,options,external_ids",
+                "Logical_Switch_Port", timeout),
+            "")
+    vyos = {}
+    seen = set()
+    for entity in gateways or []:
+        ip = _gateway_ip(_gateway_view(entity))
+        if not ip or ip in seen:
+            continue
+        seen.add(ip)
+        vyos[ip] = grab(
+            "vyos_" + ip, lambda ip=ip: vyos_dump(ip, timeout), "")
     return {
         "subnets": subnets,
         "routers": routers,
@@ -1444,6 +1480,11 @@ def collect(timeout):
         "vpc_names": _vpc_names(routers),
         "tap_hosts": tap_hosts,
         "taps": taps,
+        "gateways": gateways,
+        "ls_ports": ls_ports,
+        "lsp_text": lsp_text,
+        "vyos": vyos,
+        "binding_text": binding_text,
         "errors": errors,
     }
 
@@ -1707,10 +1748,54 @@ def write_pbr_table(policies, atlas, nb_text, router_map, router_policy_text, po
     return len(miss_rows)
 
 
-def write_bgp_table(sessions, atlas, router_map, learned_prefixes, handle, failed=None):
+def _received_pairs(attrs):
+    """(prefix, nexthop) from the parallel received-route columns."""
+    rrl = attrs.get("received_route_list")
+    na_list = pl_list = nh_list = None
+    if isinstance(rrl, dict):
+        na_list = rrl.get("network_address")
+        pl_list = rrl.get("prefix_length")
+        nh_list = rrl.get("next_hop")
+    if na_list is None:
+        na_list = attrs.get("received_route_list.network_address")
+    if pl_list is None:
+        pl_list = attrs.get("received_route_list.prefix_length")
+    if nh_list is None:
+        nh_list = attrs.get("received_route_list.next_hop")
+    pairs = []
+    if isinstance(rrl, list) and rrl and isinstance(rrl[0], dict):
+        for item in rrl:
+            na = str(item.get("network_address") or item.get("network") or "").strip()
+            pl = str(item.get("prefix_length") or item.get("prefix") or "").strip()
+            nh = str(item.get("next_hop") or item.get("nexthop") or "").strip()
+            if na and pl:
+                pairs.append(("%s/%s" % (na, pl), nh))
+            elif na:
+                pairs.append((na, nh))
+        return pairs
+    if na_list is None:
+        return pairs
+    na_list = _as_list(na_list)
+    pl_list = _as_list(pl_list) if pl_list is not None else []
+    nh_list = _as_list(nh_list) if nh_list is not None else []
+    for index, na in enumerate(na_list):
+        na = str(na).strip()
+        pl = str(pl_list[index]).strip() if index < len(pl_list) else ""
+        nh = str(nh_list[index]).strip() if index < len(nh_list) else ""
+        if na and pl:
+            pairs.append(("%s/%s" % (na, pl), nh))
+        elif na:
+            pairs.append((na, nh))
+    return pairs
+
+
+def write_bgp_table(sessions, atlas, router_map, learned_prefixes, handle,
+                    failed=None, gateways=None):
     """BGP. Each received prefix must be a static route or a Southbound Learned_Route.
 
     IC routes and Northbound ic-learned routes are not Learned_Route rows.
+    Several nexthops for one prefix are ECMP. The active speaker must be a
+    candidate node. No hot-standby node is required.
     """
     if not sessions:
         handle.write("FVN bgp: idf=0 atlas=0 missing=0\n")
@@ -1719,6 +1804,12 @@ def write_bgp_table(sessions, atlas, router_map, learned_prefixes, handle, faile
     miss_rows = []
     count = len([e for e in sessions if _entity_id(e)])
     atlas_count = len(atlas or set())
+    gw_by_id = {}
+    for entity in gateways or []:
+        view = _gateway_view(entity)
+        if view["uuid"]:
+            gw_by_id[view["uuid"]] = view
+    ecmp = 0
     sb_learned = set()
     for pfx in (learned_prefixes or []):
         if isinstance(pfx, str):
@@ -1740,49 +1831,35 @@ def write_bgp_table(sessions, atlas, router_map, learned_prefixes, handle, faile
             continue
         attrs = _attrs(entity)
         vpc = str(attrs.get("virtual_network_uuid") or "").strip().lower()
-        # received prefixes: IDF column is received_route_list, which may be
-        # a list of dicts (network_address, prefix_length) or two parallel
-        # lists (received_route_list.network_address, .prefix_length).
-        received = []
-        rrl = attrs.get("received_route_list")
-        na_list = None
-        pl_list = None
-        if isinstance(rrl, dict):
-            na_list = rrl.get("network_address")
-            pl_list = rrl.get("prefix_length")
-        if na_list is None:
-            na_list = attrs.get("received_route_list.network_address")
-        if pl_list is None:
-            pl_list = attrs.get("received_route_list.prefix_length")
-        if isinstance(rrl, list) and rrl and isinstance(rrl[0], dict):
-            for item in rrl:
-                na = str(item.get("network_address") or item.get("network") or "").strip()
-                pl = str(item.get("prefix_length") or item.get("prefix") or "").strip()
-                if na and pl:
-                    received.append("%s/%s" % (na, pl))
-                elif na:
-                    received.append(na)
-        elif na_list is not None:
-            na_list = _as_list(na_list)
-            pl_list = _as_list(pl_list) if pl_list is not None else []
-            for i, na in enumerate(na_list):
-                na = str(na).strip()
-                pl = str(pl_list[i]).strip() if i < len(pl_list) else ""
-                if na and pl:
-                    received.append("%s/%s" % (na, pl))
-                elif na:
-                    received.append(na)
-        if not received and isinstance(rrl, list):
-            for item in rrl:
-                received.append(str(item).strip())
+        local_gw = str(attrs.get("local_gateway_uuid") or "").strip().lower()
+        gateway = gw_by_id.get(local_gw) or {}
+        if gateway.get("active") and gateway.get("candidates"):
+            if gateway["active"] not in gateway["candidates"]:
+                miss_rows.append(_miss(
+                    "bgp", uid, vpc, "idf", gateway["active"],
+                    "active node %s is not in node_candidate_list" % gateway["active"]))
+        pairs = _received_pairs(attrs)
+        hops = {}
+        for prefix, nexthop in pairs:
+            hops.setdefault(prefix, set())
+            if nexthop:
+                hops[prefix].add(nexthop)
+        for prefix, nexthops in hops.items():
+            if len(nexthops) > 1:
+                ecmp += 1
+        received = list(hops.keys())
         if not received:
-            # fallback: try flat attribute names
+            rrl = attrs.get("received_route_list")
+            if isinstance(rrl, list):
+                for item in rrl:
+                    if not isinstance(item, dict):
+                        received.append(str(item).strip())
+        if not received:
             for key in ("received_prefix_list", "received_prefixes", "received"):
                 val = attrs.get(key)
                 if val is not None:
                     received = _as_list(val)
                     break
-        # static routes for this VPC
         static = set()
         for name, prefixes in (router_map or {}).items():
             if vpc and vpc in str(name).lower():
@@ -1796,51 +1873,551 @@ def write_bgp_table(sessions, atlas, router_map, learned_prefixes, handle, faile
             miss_rows.append(_miss(
                 "bgp", uid, vpc, "nb", prefix,
                 "received prefix %s is not a static route or learned route" % prefix))
-    handle.write("FVN bgp: idf=%s atlas=%s missing=%s\n" % (
-        count, atlas_count, len(miss_rows)))
+    handle.write("FVN bgp: idf=%s atlas=%s ecmp=%s missing=%s\n" % (
+        count, atlas_count, ecmp, len(miss_rows)))
+    handle.write(
+        "bgp note: several nexthops for one prefix are ECMP. The active "
+        "speaker must be a candidate node. Hot-standby is not required.\n")
     _write_misses(handle, miss_rows)
     if failed is not None:
         failed.extend(miss_rows)
     return len(miss_rows)
 
 
-def write_l2gw_table(stretches, atlas, nb_text, sb_text, handle, failed=None):
-    """L2 gateway. Empty stretch is a pass."""
-    if not stretches:
-        handle.write("FVN l2gw: idf=0 atlas=0 missing=0\n")
-        handle.write("l2gw note: no layer2 stretches on this PC.\n")
-        return 0
-    miss_rows = []
-    count = len([e for e in stretches if _entity_id(e)])
-    atlas_count = len(atlas or set())
-    nb_lower = (nb_text or "").lower()
-    sb_lower = (sb_text or "").lower()
-    for entity in stretches:
+def _text(attrs, key):
+    value = (attrs or {}).get(key)
+    if isinstance(value, list):
+        return " ".join(str(item) for item in value if item is not None and str(item) != "")
+    return "" if value is None else str(value)
+
+
+def _stretch_row(entity):
+    """Indexed layer2_stretch columns. The protobuf blob is not read."""
+    attrs = _attrs(entity)
+    vteps = []
+    for item in _as_list(attrs.get("vtep_status.vtep_ip")):
+        text = str(item or "").strip()
+        if text:
+            vteps.append(text)
+    return {
+        "uuid": _entity_id(entity),
+        "name": _text(attrs, "name"),
+        "subnet": _text(attrs, "local_site_params.subnet_uuid").lower(),
+        "remote_subnet": _text(attrs, "remote_site_params.subnet_uuid").lower(),
+        "local_gw": _text(attrs, "local_site_params.vtep_gateway_uuid").lower(),
+        "remote_gw": _text(attrs, "remote_site_params.vtep_gateway_uuid").lower(),
+        "vni": _text(attrs, "vxlan_vni"),
+        "local_iface": _text(attrs, "local_site_params.l2_vpn_interface_ip"),
+        "remote_iface": _text(attrs, "remote_site_params.l2_vpn_interface_ip"),
+        "vteps": vteps,
+        "state": _text(attrs, "status.state"),
+        "tunnel": _text(attrs, "status.tunnel_state"),
+        "iface_state": _text(attrs, "status.interface_state"),
+        "detail": _text(attrs, "status.detail"),
+    }
+
+
+def _gateway_map(entities):
+    out = {}
+    for entity in entities or []:
         uid = _entity_id(entity)
         if not uid:
             continue
         attrs = _attrs(entity)
-        name = str(attrs.get("name") or "")
-        if uid not in (atlas or set()):
-            miss_rows.append(_miss(
-                "l2gw", uid, name, "atlas", uid,
-                "atlas layer2_stretch.list has no %s" % uid))
+        out[uid] = {
+            "name": _text(attrs, "name"),
+            "public_ip": _text(attrs, "public_ip"),
+            "vnic": _text(attrs, "deployment_config.vnic_ip_address"),
+        }
+    return out
+
+
+def _gateway_ip(gateway):
+    return (gateway.get("public_ip") or gateway.get("vnic") or "").strip()
+
+
+def _flag_true(attrs, *keys):
+    for key in keys:
+        value = (attrs or {}).get(key)
+        if isinstance(value, list):
+            if any(_flag_true({"v": item}, "v") for item in value):
+                return True
             continue
-        if uid not in nb_lower:
-            miss_rows.append(_miss(
-                "l2gw", uid, name, "nb", "localnet/l2gateway/geneve port",
-                "OVN-NB has no port referencing stretch %s" % uid))
+        if str(value).strip().lower() in ("1", "true", "yes"):
+            return True
+    return False
+
+
+def _is_false(value):
+    if isinstance(value, list):
+        return any(_is_false(item) for item in value)
+    return str(value).strip().lower() in ("0", "false", "no")
+
+
+def _gateway_kinds(attrs):
+    kinds = []
+    if _flag_true(attrs, "internal_state.has_vpn_service", "has_vpn_service"):
+        kinds.append("vpn")
+    if _flag_true(attrs, "internal_state.has_vtep_service", "has_vtep_service"):
+        kinds.append("vtep")
+    if _flag_true(attrs, "internal_state.has_bgp_service", "has_bgp_service"):
+        kinds.append("bgp")
+    return kinds
+
+
+def _gateway_vpc(attrs):
+    for key in (
+            "bgp_service_config.virtual_network_uuid",
+            "vtep_service_config.virtual_network_uuid",
+            "virtual_network_uuid"):
+        text = _text(attrs, key).strip().lower()
+        if text:
+            return text
+    return ""
+
+
+def _gateway_view(entity):
+    attrs = _attrs(entity)
+    return {
+        "uuid": _entity_id(entity),
+        "name": _text(attrs, "name"),
+        "public_ip": _text(attrs, "public_ip"),
+        "vnic": _text(attrs, "deployment_config.vnic_ip_address"),
+        "kinds": _gateway_kinds(attrs),
+        "vpc": _gateway_vpc(attrs),
+        "active": _text(attrs, "service_node.active_node.uuid").strip().lower(),
+        "candidates": [
+            str(item).strip().lower()
+            for item in _as_list(attrs.get("service_node.node_candidate_list"))
+            if str(item).strip()],
+    }
+
+
+_ROUTE_PREFIX_RE = re.compile(r"\d+\.\d+\.\d+\.\d+/\d+")
+NONAT_LIMIT = 4
+
+
+def _vyos_prefixes(text):
+    """Routed prefixes on the VM, without the management and link-local nets."""
+    found = []
+    for line in (text or "").splitlines():
+        if line.startswith("---"):
             continue
-        if uid not in sb_lower:
+        for prefix in _ROUTE_PREFIX_RE.findall(line):
+            if prefix.startswith(("0.0.0.0/", "100.64.", "169.254.")):
+                continue
+            if prefix not in found:
+                found.append(prefix)
+    return found
+
+
+def _vpc_programmed(vpc, router_map, sb_names):
+    nb = any(vpc and vpc in str(name).lower() for name in (router_map or {}))
+    sb = any(vpc and vpc in str(name).lower() for name in (sb_names or []))
+    return nb, sb
+
+
+def write_vyos_table(gateways, vyos, router_map, sb_names, learned_prefixes,
+                     handle, failed=None, errors=None):
+    """Log into every local VPN, VTEP, and BGP gateway VM.
+
+    A remote gateway with no address is not a VM. A login failure is a miss.
+    After login, the VPC must be a Northbound router and a Southbound datapath.
+    A VPN VM must show ipsec, vti, or gre. A BGP VM must be running BGP.
+    A route on the VM, other than the management net, must be a static route
+    on that VPC or a Southbound Learned_Route.
+    """
+    errors = errors or {}
+    if errors.get("idf_gw") and not gateways:
+        handle.write("FVN vyos: gateways=0 missing=1\n")
+        handle.write("FVN vyos fetch: error=%s\n" % errors["idf_gw"])
+        if failed is not None:
+            failed.append(_miss("vyos", "", "", "fetch", "", errors["idf_gw"]))
+        return 1
+    rows = [_gateway_view(entity) for entity in gateways or []]
+    rows = [row for row in rows if row["uuid"]]
+    if not rows:
+        handle.write("FVN vyos: gateways=0 missing=0\n")
+        handle.write(
+            "vyos note: no VPN, VTEP, or BGP gateway VMs on this PC.\n")
+        return 0
+    learned = set(str(item).strip() for item in (learned_prefixes or []) if str(item).strip())
+    miss_rows = []
+    shown = []
+    for row in rows:
+        ip = _gateway_ip(row)
+        kinds = ",".join(row["kinds"]) or "gateway"
+        if not ip:
+            shown.append({
+                "kind": kinds, "name": row["name"], "uuid": row["uuid"],
+                "vpc": row["vpc"], "ip": "", "login": "skip",
+                "interfaces": "", "routes": "", "nb": "", "sb": "",
+            })
+            continue
+        text = (vyos or {}).get(ip) or ""
+        if errors.get("vyos_" + ip):
+            text = "vyos login failed: " + errors["vyos_" + ip]
+        login_ok = bool(text) and not text.startswith("vyos login failed")
+        blob = text.lower()
+        if "ipsec" in blob or "vti" in blob or "gre" in blob:
+            interfaces = "tunnel"
+        elif "vxlan" in blob:
+            interfaces = "vxlan"
+        elif login_ok:
+            interfaces = "up"
+        else:
+            interfaces = ""
+        prefixes = _vyos_prefixes(text) if login_ok else []
+        nb_ok, sb_ok = _vpc_programmed(row["vpc"], router_map, sb_names)
+        shown.append({
+            "kind": kinds, "name": row["name"], "uuid": row["uuid"],
+            "vpc": row["vpc"], "ip": ip,
+            "login": "yes" if login_ok else "no",
+            "interfaces": interfaces,
+            "routes": " ".join(prefixes),
+            "nb": "yes" if nb_ok else "no",
+            "sb": "yes" if sb_ok else "no",
+        })
+        if not login_ok:
             miss_rows.append(_miss(
-                "l2gw", uid, name, "sb", "Port_Binding",
-                "OVN-SB has no binding for stretch %s" % uid))
-    handle.write("FVN l2gw: idf=%s atlas=%s missing=%s\n" % (
-        count, atlas_count, len(miss_rows)))
+                "vyos", row["uuid"], row["name"], "vyos", ip,
+                text or ("vyos login failed: %s" % ip)))
+            continue
+        if not row["vpc"]:
+            miss_rows.append(_miss(
+                "vyos", row["uuid"], row["name"], "idf", "virtual_network_uuid",
+                "gateway has no VPC"))
+        elif not nb_ok:
+            miss_rows.append(_miss(
+                "vyos", row["uuid"], row["name"], "nb", row["vpc"],
+                "OVN-NB has no router for %s" % row["vpc"]))
+        elif not sb_ok:
+            miss_rows.append(_miss(
+                "vyos", row["uuid"], row["name"], "sb", row["vpc"],
+                "OVN-SB has no datapath for %s" % row["vpc"]))
+        if "vpn" in row["kinds"] and not any(
+                token in blob for token in ("ipsec", "vti", "gre")):
+            miss_rows.append(_miss(
+                "vyos", row["uuid"], row["name"], "vyos", "ipsec",
+                "VPN gateway has no ipsec, vti, or gre interface"))
+        if "bgp" in row["kinds"] and (
+                "bgp instance not found" in blob or "bgp" not in blob):
+            miss_rows.append(_miss(
+                "vyos", row["uuid"], row["name"], "vyos", "bgp",
+                "BGP gateway is not running BGP"))
+        if row["vpc"] and (nb_ok or sb_ok):
+            static = set()
+            for name, prefixes_on in (router_map or {}).items():
+                if row["vpc"] in str(name).lower():
+                    static.update(prefixes_on or set())
+            for prefix in prefixes:
+                if prefix in static or prefix in learned:
+                    continue
+                miss_rows.append(_miss(
+                    "vyos", row["uuid"], row["name"], "nb", prefix,
+                    "vyos route %s is not on the VPC router or Learned_Route" % prefix))
+    handle.write("FVN vyos: gateways=%s missing=%s\n" % (len(rows), len(miss_rows)))
+    handle.write(
+        "vyos note: every local VPN, VTEP, and BGP VM is logged into. "
+        "A remote gateway with no address is skipped. VPN must show ipsec, "
+        "vti, or gre. BGP must be running. A VM route other than 100.64 and "
+        "169.254 must be a VPC static route or a Southbound Learned_Route.\n")
+    _table(handle, [
+        "kind", "name", "uuid", "vpc", "ip", "login",
+        "interfaces", "routes", "nb", "sb"], shown)
     _write_misses(handle, miss_rows)
     if failed is not None:
         failed.extend(miss_rows)
     return len(miss_rows)
+
+
+def _nonat_by_vpc(routers, subnets):
+    found = {}
+    names = {}
+    for entity in routers or []:
+        vpc = _entity_id(entity)
+        if not vpc:
+            continue
+        names[vpc] = _text(_attrs(entity), "name")
+        attrs = _attrs(entity)
+        subs = [
+            str(item).strip().lower()
+            for item in _as_list(attrs.get("external_subnet_list.subnet_uuid"))
+            if str(item).strip()]
+        flags = attrs.get("external_subnet_list.enable_snat")
+        if flags is None:
+            flags = attrs.get("external_subnet_list.is_nat_enabled")
+        flags = _as_list(flags)
+        bucket = found.setdefault(vpc, set())
+        for index, subnet in enumerate(subs):
+            if index < len(flags) and _is_false(flags[index]):
+                bucket.add(subnet)
+    for entity in subnets or []:
+        uid = _entity_id(entity)
+        attrs = _attrs(entity)
+        vpc = _text(attrs, "virtual_network_uuid").strip().lower()
+        if not uid or not vpc or not _flag_true(attrs, "is_external"):
+            continue
+        nat_off = False
+        for key in ("enable_nat", "is_nat_enabled", "enable_snat"):
+            if key in attrs and _is_false(attrs.get(key)):
+                nat_off = True
+        if nat_off:
+            found.setdefault(vpc, set()).add(uid)
+            names.setdefault(vpc, "")
+    return found, names
+
+
+def write_nonat_table(routers, subnets, handle, failed=None):
+    """A VPC may attach at most four external no-NAT networks."""
+    found, names = _nonat_by_vpc(routers, subnets)
+    rows = []
+    miss_rows = []
+    worst = 0
+    for vpc, subs in found.items():
+        count = len(subs)
+        if count <= 0:
+            continue
+        worst = max(worst, count)
+        rows.append({
+            "vpc": vpc,
+            "name": names.get(vpc, ""),
+            "nonat": count,
+            "limit": NONAT_LIMIT,
+            "match": "yes" if count <= NONAT_LIMIT else "no",
+        })
+        if count > NONAT_LIMIT:
+            miss_rows.append(_miss(
+                "nonat", vpc, names.get(vpc, ""), "idf", str(NONAT_LIMIT),
+                "VPC has %s no-NAT external networks, limit is %s" % (
+                    count, NONAT_LIMIT)))
+    handle.write("FVN nonat: vpcs=%s max=%s limit=%s missing=%s\n" % (
+        len(rows), worst, NONAT_LIMIT, len(miss_rows)))
+    handle.write(
+        "nonat note: a VPC can attach up to %s external networks with NAT off. "
+        "More than that is a miss.\n" % NONAT_LIMIT)
+    if rows:
+        _table(handle, ["vpc", "name", "nonat", "limit", "match"], rows)
+    _write_misses(handle, miss_rows)
+    if failed is not None:
+        failed.extend(miss_rows)
+    return len(miss_rows)
+
+
+def vyos_dump(ip, timeout):
+    """Interfaces and routes. Password login first, then the PC client key."""
+    remote = (
+        "ip -br link; echo ---IF---; ip -d link show type vxlan; "
+        "echo ---RT---; ip route; echo ---SEC---; "
+        "sudo ipsec status 2>/dev/null | head -n 40; echo ---BGP---; "
+        "vtysh -c 'show ip bgp summary' 2>/dev/null | head -n 40")
+    opts = [
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "ConnectTimeout=15",
+    ]
+    rc, out, err = _run(
+        ["sshpass", "-p", "vyos", "ssh",
+         "-o", "PreferredAuthentications=password",
+         "-o", "PubkeyAuthentication=no"] + opts + ["vyos@" + ip, remote],
+        min(int(timeout), 40))
+    if rc == 0:
+        return out or ""
+    rc2, out2, err2 = _run(
+        ["ssh", "-o", "BatchMode=yes"] + opts + ["vyos@" + ip, remote],
+        min(int(timeout), 40))
+    if rc2 == 0:
+        return out2 or ""
+    detail = (err2 or err or out2 or out or "login failed").split("\n", 1)[0][:200]
+    return "vyos login failed: " + detail
+
+
+def _csv_table(text):
+    return list(csv.reader(io.StringIO(text or "")))
+
+
+def _ls_ports(text):
+    """Logical switch name to the port uuids on that switch."""
+    found = []
+    for cols in _csv_table(text):
+        if len(cols) < 3:
+            continue
+        ports = set()
+        for token in cols[2].replace(",", " ").split():
+            if UUID_RE.match(token):
+                ports.add(token.lower())
+        found.append((cols[1].strip(), ports))
+    return found
+
+
+def _lsp_by_uuid(text):
+    found = {}
+    for cols in _csv_table(text):
+        if len(cols) < 5:
+            continue
+        uid = cols[0].strip().lower()
+        if not UUID_RE.match(uid):
+            continue
+        found[uid] = {
+            "name": cols[1].strip(),
+            "type": cols[2].strip().lower(),
+            "options": cols[3],
+            "external_ids": cols[4],
+        }
+    return found
+
+
+def write_l2gw_table(stretches, atlas, gateways, ls_ports, lsp_text, sb_names,
+                     binding_text, vyos, handle, failed=None, errors=None):
+    """Each layer2_stretch against Atlas, the gateway VXLAN, NB, and SB.
+
+    No stretches is a pass. The gateway is not contacted in that case.
+    """
+    if not stretches:
+        handle.write("FVN l2gw: idf=0 atlas=0 missing=0\n")
+        handle.write("l2gw note: no layer2 stretches on this PC.\n")
+        return 0
+    errors = errors or {}
+    gw_by_id = _gateway_map(gateways)
+    switches = _ls_ports(ls_ports)
+    ports = _lsp_by_uuid(lsp_text)
+    binding = binding_text or ""
+    miss_rows = []
+    shown = []
+    count = 0
+    for entity in stretches:
+        row = _stretch_row(entity)
+        uid = row["uuid"]
+        if not uid:
+            continue
+        count += 1
+        name = row["name"]
+        gateway = gw_by_id.get(row["local_gw"]) or {}
+        ip = _gateway_ip(gateway)
+        vyos_text = (vyos or {}).get(ip) or ""
+        if errors.get("vyos_" + ip):
+            vyos_text = "vyos login failed: " + errors["vyos_" + ip]
+        nb_ok, nb_detail = _stretch_nb(row, switches, ports, errors)
+        sb_ok, sb_detail = _stretch_sb(row, sb_names, binding, ports, switches, errors)
+        vyos_ok, vyos_detail = _stretch_vyos(row, ip, vyos_text)
+        shown.append({
+            "name": name,
+            "uuid": uid,
+            "subnet": row["subnet"],
+            "vni": row["vni"],
+            "local_gw": row["local_gw"],
+            "gateway_ip": ip,
+            "remote_vtep": " ".join(row["vteps"]),
+            "state": row["state"],
+            "tunnel": row["tunnel"],
+            "vyos": "yes" if vyos_ok else "no",
+            "nb": "yes" if nb_ok else "no",
+            "sb": "yes" if sb_ok else "no",
+        })
+        if uid not in (atlas or set()):
+            detail = errors.get("atlas_l2") or (
+                "atlas layer2_stretch.list has no %s" % uid)
+            miss_rows.append(_miss("l2gw", uid, name, "atlas", uid, detail))
+        if not row["state"]:
+            miss_rows.append(_miss(
+                "l2gw", uid, name, "idf", "status.state",
+                "stretch status.state is empty"))
+        if not row["subnet"]:
+            miss_rows.append(_miss(
+                "l2gw", uid, name, "idf", "local_site_params.subnet_uuid",
+                "stretch has no local subnet"))
+        if not row["vni"]:
+            miss_rows.append(_miss(
+                "l2gw", uid, name, "idf", "vxlan_vni",
+                "stretch has no vxlan vni"))
+        if not vyos_ok:
+            miss_rows.append(_miss(
+                "l2gw", uid, name, "vyos", row["vni"], vyos_detail))
+        if not nb_ok:
+            miss_rows.append(_miss(
+                "l2gw", uid, name, "nb", "localnet/l2gateway", nb_detail))
+        if not sb_ok:
+            miss_rows.append(_miss(
+                "l2gw", uid, name, "sb", "datapath", sb_detail))
+    handle.write("FVN l2gw: idf=%s atlas=%s missing=%s\n" % (
+        count, len(atlas or set()), len(miss_rows)))
+    handle.write(
+        "l2gw note: IDF is the stretch. VyOS must show vxlan id <vni> and each "
+        "vtep_status.vtep_ip. NB must have the local subnet switch and a "
+        "localnet or l2gateway port, or the vni on a port of that switch. "
+        "SB must have that switch datapath and the port binding.\n")
+    _table(handle, [
+        "name", "uuid", "subnet", "vni", "local_gw", "gateway_ip",
+        "remote_vtep", "state", "tunnel", "vyos", "nb", "sb"], shown)
+    _write_misses(handle, miss_rows)
+    if failed is not None:
+        failed.extend(miss_rows)
+    return len(miss_rows)
+
+
+def _stretch_nb(row, switches, ports, errors):
+    if errors.get("nb_ls_ports") or errors.get("nb_lsp_type"):
+        return False, errors.get("nb_ls_ports") or errors.get("nb_lsp_type")
+    subnet = row["subnet"]
+    if not subnet:
+        return False, "no local subnet to find on a logical switch"
+    switch_ports = []
+    for name, port_ids in switches:
+        if subnet in name.lower():
+            switch_ports.extend(port_ids)
+    if not switch_ports and not any(subnet in name.lower() for name, _ids in switches):
+        return False, "OVN-NB has no logical switch for subnet %s" % subnet
+    vni = row["vni"]
+    uid = row["uuid"]
+    for port_id in switch_ports:
+        port = ports.get(port_id) or {}
+        blob = " ".join([
+            port.get("name") or "", port.get("type") or "",
+            port.get("options") or "", port.get("external_ids") or ""]).lower()
+        if port.get("type") in ("localnet", "l2gateway"):
+            return True, port.get("name") or port_id
+        if uid and uid in blob:
+            return True, port.get("name") or port_id
+        if vni and vni in (port.get("options") or ""):
+            return True, port.get("name") or port_id
+    return False, "no localnet/l2gateway port and vxlan vni %s not on subnet %s" % (
+        vni, subnet)
+
+
+def _stretch_sb(row, sb_names, binding, ports, switches, errors):
+    if errors.get("sb_dp"):
+        return False, errors["sb_dp"]
+    subnet = row["subnet"]
+    if not any(subnet and subnet in name.lower() for name in (sb_names or [])):
+        return False, "OVN-SB has no datapath for subnet %s" % subnet
+    names = []
+    for name, port_ids in switches:
+        if subnet and subnet in name.lower():
+            for port_id in port_ids:
+                port = ports.get(port_id) or {}
+                if port.get("name"):
+                    names.append(port["name"])
+    if not names:
+        return True, ""
+    blob = binding or ""
+    for name in names:
+        if name and name in blob:
+            return True, name
+    return False, "OVN-SB has no Port_Binding for %s" % names[0]
+
+
+def _stretch_vyos(row, ip, text):
+    if not ip:
+        return False, "local vtep gateway has no public_ip or vnic address"
+    if not text or text.startswith("vyos login failed"):
+        return False, text or ("vyos login failed: %s" % ip)
+    vni = row["vni"]
+    if vni and ("vxlan id %s" % vni) not in text and ("id %s" % vni) not in text:
+        return False, "vyos has no vxlan id %s" % vni
+    for remote in row["vteps"]:
+        if remote not in text:
+            return False, "vyos vxlan has no remote %s" % remote
+    return True, ""
 
 
 def run_checks(data, handle):
@@ -1971,11 +2548,22 @@ def run_checks(data, handle):
     total += _safe(handle, "route", route, failed)
     total += _safe(handle, "l2gw", lambda: write_l2gw_table(
         data.get("stretches") or [], atlas.get("l2gw") or set(),
-        data.get("nb_extra") or "", data.get("sb_extra") or "", handle, failed), failed)
+        data.get("gateways") or [], data.get("ls_ports") or "",
+        data.get("lsp_text") or "", data.get("sb_names") or set(),
+        data.get("binding_text") or "", data.get("vyos") or {},
+        handle, failed, data.get("errors")), failed)
     total += _safe(handle, "bgp", lambda: write_bgp_table(
         data.get("sessions") or [], atlas.get("bgp") or set(),
         data.get("router_map") or {},
         data.get("sb_learned_prefixes") or [],
+        handle, failed, data.get("gateways") or []), failed)
+    total += _safe(handle, "vyos", lambda: write_vyos_table(
+        data.get("gateways") or [], data.get("vyos") or {},
+        data.get("router_map") or {}, data.get("sb_names") or set(),
+        data.get("sb_learned_prefixes") or [],
+        handle, failed, data.get("errors")), failed)
+    total += _safe(handle, "nonat", lambda: write_nonat_table(
+        data.get("routers") or [], data.get("subnets") or [],
         handle, failed), failed)
     total += _safe(handle, "lb", lambda: write_lb_table(
         data.get("lb_sessions") or [], atlas.get("lb") or set(),
@@ -2350,8 +2938,110 @@ def self_test():
     buf = io.StringIO()
     run_checks(data7, buf)
     t = buf.getvalue()
-    if "FVN bgp: idf=1 atlas=1 missing=0" not in t:
+    if "FVN bgp: idf=1 atlas=1 ecmp=0 missing=0" not in t:
         raise SystemExit("Southbound Learned_Route prefix was a miss:\n%s" % t)
+
+    # every local gateway VM is logged into; a failed login is a miss
+    data8, _subnet, vpc, node, learned, chassis = _sample()
+    vpn = "abababab-abab-4aba-8aba-abababababab"
+    vtep = "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd"
+    data8["gateways"] = [
+        {"entity_guid": {"entity_id": vpn}, "attribute_data_map": [
+            {"name": "name", "value": {"str_value": "vpn-gw"}},
+            {"name": "public_ip", "value": {"str_value": "198.51.100.10"}},
+            {"name": "virtual_network_uuid", "value": {"str_value": vpc}},
+            {"name": "internal_state.has_vpn_service", "value": {"bool_value": True}},
+        ]},
+        {"entity_guid": {"entity_id": vtep}, "attribute_data_map": [
+            {"name": "name", "value": {"str_value": "vtep-gw"}},
+            {"name": "public_ip", "value": {"str_value": "198.51.100.11"}},
+            {"name": "virtual_network_uuid", "value": {"str_value": vpc}},
+            {"name": "internal_state.has_vtep_service", "value": {"bool_value": True}},
+        ]},
+    ]
+    data8["vyos"] = {
+        "198.51.100.10": "vyos login failed: permission denied",
+        "198.51.100.11": "vxlan id 5000\n10.1.0.0/24 via 198.51.100.1 dev vxlan0\n",
+    }
+    data8["sb_learned_prefixes"] = ["10.1.0.0/24"]
+    buf = io.StringIO()
+    run_checks(data8, buf)
+    t = buf.getvalue()
+    if "198.51.100.10" not in t or "198.51.100.11" not in t:
+        raise SystemExit("not every gateway VM was listed:\n%s" % t)
+    if "vyos login failed" not in t:
+        raise SystemExit("VPN login failure was not a miss:\n%s" % t)
+
+    # four no-NAT networks pass; five do not. ECMP is not a miss.
+    # a speaker on a candidate node passes; one off the list does not.
+    data9, _subnet, vpc, node, learned, chassis = _sample()
+    subs = []
+    flags = []
+    for index in range(5):
+        subs.append("12121212-1212-4121-8121-12121212121%s" % index)
+        flags.append(False)
+    data9["routers"][0]["attribute_data_map"].extend([
+        {"name": "external_subnet_list.subnet_uuid", "value": {
+            "str_list": {"value_list": subs}}},
+        {"name": "external_subnet_list.enable_snat", "value": {
+            "bool_list": {"value_list": flags}}},
+    ])
+    buf = io.StringIO()
+    run_checks(data9, buf)
+    t = buf.getvalue()
+    if "limit is 4" not in t:
+        raise SystemExit("five no-NAT networks were allowed:\n%s" % t)
+    data9["routers"][0]["attribute_data_map"][-2]["value"]["str_list"]["value_list"] = subs[:4]
+    data9["routers"][0]["attribute_data_map"][-1]["value"]["bool_list"]["value_list"] = flags[:4]
+    speaker = "34343434-3434-4343-8343-343434343434"
+    other = "56565656-5656-4565-8565-565656565656"
+    data9["gateways"] = [{
+        "entity_guid": {"entity_id": speaker},
+        "attribute_data_map": [
+            {"name": "name", "value": {"str_value": "bgp-gw"}},
+            {"name": "public_ip", "value": {"str_value": "198.51.100.20"}},
+            {"name": "virtual_network_uuid", "value": {"str_value": vpc}},
+            {"name": "internal_state.has_bgp_service", "value": {"bool_value": True}},
+            {"name": "service_node.active_node.uuid", "value": {"str_value": node}},
+            {"name": "service_node.node_candidate_list", "value": {
+                "str_list": {"value_list": [node]}}},
+        ],
+    }]
+    data9["vyos"] = {
+        "198.51.100.20": "bgp summary\n10.2.0.0/24 via 198.51.100.1\n",
+    }
+    data9["sb_learned_prefixes"] = ["10.2.0.0/24"]
+    bgp = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeef"
+    data9["sessions"] = [{
+        "entity_guid": {"entity_id": bgp},
+        "attribute_data_map": [
+            {"name": "virtual_network_uuid", "value": {"str_value": vpc}},
+            {"name": "local_gateway_uuid", "value": {"str_value": speaker}},
+            {"name": "received_route_list.network_address", "value": {
+                "str_list": {"value_list": ["203.0.113.0", "203.0.113.0"]}}},
+            {"name": "received_route_list.prefix_length", "value": {
+                "int64_list": {"value_list": [24, 24]}}},
+            {"name": "received_route_list.next_hop", "value": {
+                "str_list": {"value_list": ["192.0.2.1", "192.0.2.2"]}}},
+        ],
+    }]
+    data9["atlas"]["bgp"] = {bgp}
+    data9["router_map"] = {"router_" + vpc: {"203.0.113.0/24"}}
+    buf = io.StringIO()
+    run_checks(data9, buf)
+    t = buf.getvalue()
+    if "FVN nonat: vpcs=1 max=4 limit=4 missing=0" not in t:
+        raise SystemExit("four no-NAT networks were a miss:\n%s" % t)
+    if "ecmp=1" not in t:
+        raise SystemExit("two nexthops were not ECMP:\n%s" % t)
+    if "not in node_candidate_list" in t:
+        raise SystemExit("a speaker on its only candidate was a miss:\n%s" % t)
+    data9["gateways"][0]["attribute_data_map"][4]["value"]["str_value"] = other
+    buf = io.StringIO()
+    run_checks(data9, buf)
+    t = buf.getvalue()
+    if "not in node_candidate_list" not in t:
+        raise SystemExit("speaker off the candidate list was allowed:\n%s" % t)
 
     print("self-test ok missing=%s" % missing)
 
