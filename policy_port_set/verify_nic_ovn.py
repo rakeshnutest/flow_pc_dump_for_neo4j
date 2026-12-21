@@ -28,7 +28,8 @@ then IPv6. Each block starts with a traffic line, then the winning outgoing
 ACL and the winning incoming ACL. The last line of the block is verdict:
 allow or verdict: deny. An enforce drop denies. A monitor drop does not.
 
-A human-readable ACL table is printed at the bottom. It resolves port-set
+A human-readable ACL table is printed at the bottom. The actual source and
+destination NIC IPs are printed immediately before it. It resolves port-set
 UUIDs to their IDF names and address-set UUIDs to their current IPs/CIDRs,
 and shows priority, action, protocol/ports, and full IPv4 or IPv6 source and
 destination addresses. The raw JSON above it is unchanged for scripting.
@@ -1474,6 +1475,22 @@ def write_table(handle, rows, columns):
                 for cell, width in zip(cells, widths)).rstrip() + "\n")
 
 
+def write_acl_endpoints(handle, entries):
+    """Actual NIC IPs immediately above the ACL table.
+
+    entries is (label, nic_uuid, facts), where label is source/destination.
+    All configured IPv4 and IPv6 addresses are printed in full.
+    """
+    lines = []
+    for label, nic, facts in entries:
+        rec = (facts or {}).get(str(nic or "").strip().lower()) or {}
+        ips = list(rec.get("ipv4") or []) + list(rec.get("ipv6") or [])
+        lines.append("%s IP: %s" % (
+            str(label).capitalize(),
+            ", ".join(str(ip) for ip in ips) if ips else "none"))
+    handle.write("\n" + "\n".join(lines) + "\n")
+
+
 def write_acl_tables(handle, groups, port_set_names, address_sets,
                      port_set_address_map=None):
     """Human-readable ACL table(s) printed after the raw output."""
@@ -1486,8 +1503,8 @@ def write_acl_tables(handle, groups, port_set_names, address_sets,
         ("Effect", "effect", 7),
         ("Protocol", "protocol", 10),
         ("Ports", "ports", 18),
-        ("Source", "source", 44),
-        ("Destination", "destination", 44),
+        ("Source IP", "source", 44),
+        ("Destination IP", "destination", 44),
         ("ACL", "acl", 36),
         ("Label", "label", 7),
     ]
@@ -1703,8 +1720,10 @@ def directional_acls(nb_rows, owners, direction):
         found, key=lambda rec: _prio_num(rec.get("priority")), reverse=True)
 
 
-def write_acl_group(handle, label, rows, host):
+def write_acl_group(handle, label, rows, host, include_details=True):
     handle.write("%s acls=%s\n" % (label, len(rows)))
+    if not include_details:
+        return
     for rec in rows:
         handle.write("OVN NB %s: %s\n" % (label, json.dumps({
             "acl": rec.get("acl") or "",
@@ -1734,13 +1753,14 @@ def write_directional_acls(nb_rows, src_sets, dst_sets, hosts, macs,
             handle, label, rows, host_for(hosts, nic, _mac_of(macs, nic)))
 
 
-def write_nic_acls(nb_rows, nic_sets, hosts, macs, nic, handle):
-    """Every incoming and outgoing ACL for one NIC's port sets."""
+def write_nic_acls(nb_rows, nic_sets, hosts, macs, nic, handle,
+                   include_details=True):
+    """Incoming/outgoing ACL counts and, by default, every ACL for one NIC."""
     host = host_for(hosts, nic, _mac_of(macs, nic))
     for label, direction in (
             ("incoming", "to-lport"), ("outgoing", "from-lport")):
         rows = directional_acls(nb_rows, nic_sets, direction)
-        write_acl_group(handle, label, rows, host)
+        write_acl_group(handle, label, rows, host, include_details)
 
 
 def write_traffic(src, dst, proto, port, outgoing, incoming, verdict,
@@ -1849,13 +1869,18 @@ def nic_acl_main(info, args, role, nic):
     write_endpoint(sys.stdout, role, nic, macs, addr_all)
     _flows, hosts = load_flows_and_hosts(
         info, [], [_mac_of(macs, nic)], min(int(args.timeout), 180))
-    write_nic_acls(nb_rows, nic_sets, hosts, macs, nic, sys.stdout)
-    write_acl_tables(sys.stdout, [
-        ("incoming ACL",
-         directional_acls(nb_rows, nic_sets, "to-lport")),
-        ("outgoing ACL",
-         directional_acls(nb_rows, nic_sets, "from-lport")),
-    ], atlas_map, address_sets)
+    write_nic_acls(
+        nb_rows, nic_sets, hosts, macs, nic, sys.stdout,
+        include_details=getattr(args, "all_acls", False))
+    if getattr(args, "all_acls", False):
+        write_acl_endpoints(sys.stdout, [(
+            "source" if role == "src" else "destination", nic, macs)])
+        write_acl_tables(sys.stdout, [
+            ("incoming ACL",
+             directional_acls(nb_rows, nic_sets, "to-lport")),
+            ("outgoing ACL",
+             directional_acls(nb_rows, nic_sets, "from-lport")),
+        ], atlas_map, address_sets)
     sys.stdout.flush()
     return 0
 
@@ -1964,6 +1989,10 @@ def traffic_main(info, args):
             flows, hosts, sys.stdout, src_remote=src_remote,
             dst_remote=dst_remote, macs=macs, family=family)
     if getattr(args, "all_acls", False):
+        write_acl_endpoints(sys.stdout, [
+            ("source", args.src, macs),
+            ("destination", args.dst, macs),
+        ])
         write_acl_tables(sys.stdout, [
             ("source outgoing ACL",
              directional_acls(nb_rows, src_sets, "from-lport")),
@@ -2286,8 +2315,36 @@ def self_test():
     table_text = table_buf.getvalue()
     if "Priority" not in table_text or "test_db_policy" not in table_text:
         raise SystemExit("table header or port-set name missing")
+    if "Source IP" not in table_text or "Destination IP" not in table_text:
+        raise SystemExit("table IP column headings missing")
     if "2001:db8:2::34/128" not in table_text:
         raise SystemExit("table output shortened IPv6 address")
+    endpoint_buf = io.StringIO()
+    write_acl_endpoints(endpoint_buf, [
+        ("source", src_nic, facts),
+        ("destination", dst_nic, facts),
+    ])
+    endpoint_text = endpoint_buf.getvalue()
+    if "Source IP: 192.168.2.34" not in endpoint_text:
+        raise SystemExit("source IP missing above table: %s" % endpoint_text)
+    if "Destination IP: 192.168.2.88" not in endpoint_text:
+        raise SystemExit("destination IP missing above table: %s" % endpoint_text)
+    dual_facts = {
+        src_nic: {"ipv4": ["192.168.2.34"],
+                  "ipv6": ["2001:db8:2::34"]},
+        dst_nic: {"ipv4": ["192.168.2.88"],
+                  "ipv6": ["2001:db8:2::88"]},
+    }
+    dual_buf = io.StringIO()
+    write_acl_endpoints(dual_buf, [
+        ("source", src_nic, dual_facts),
+        ("destination", dst_nic, dual_facts),
+    ])
+    dual_text = dual_buf.getvalue()
+    if "2001:db8:2::34" not in dual_text or "2001:db8:2::88" not in dual_text:
+        raise SystemExit("IPv6 endpoint IP missing above table: %s" % dual_text)
+    if dual_text.find("Source IP:") > dual_text.find("Destination IP:"):
+        raise SystemExit("endpoint IP order is wrong")
     for bad_src, bad_dst in (
             ("invalid", "local"), ("local", "invalid"), ("remote", "remote")):
         try:
@@ -2296,6 +2353,20 @@ def self_test():
             pass
         else:
             raise SystemExit("bad endpoint states produced a verdict")
+    if not parse_args([]).all_acls:
+        raise SystemExit("--all-acls should default to true")
+    if parse_args(["--no-all-acls"]).all_acls:
+        raise SystemExit("--no-all-acls did not disable the tables")
+    concise_buf = io.StringIO()
+    write_acl_group(
+        concise_buf, "incoming", [allow], "host", include_details=False)
+    if concise_buf.getvalue() != "incoming acls=1\n":
+        raise SystemExit("concise ACL output leaked details: %s" % concise_buf.getvalue())
+    detailed_buf = io.StringIO()
+    write_acl_group(
+        detailed_buf, "incoming", [allow], "host", include_details=True)
+    if "OVN NB incoming:" not in detailed_buf.getvalue():
+        raise SystemExit("detailed ACL output missing")
     print("self-test ok")
 
 
