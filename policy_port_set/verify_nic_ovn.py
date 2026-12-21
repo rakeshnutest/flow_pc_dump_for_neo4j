@@ -36,10 +36,18 @@ IPv6 address set. On SMSP that same call runs inside the flow-cluster atlas
 pod, port sets and NIC addresses are read from the flow-cluster IDF, and
 OVN is reached with the flow kubeconfig. An all-zero generated UUID is not
 an address set. IPv4 uses the IPv4 UUID; IPv6 uses the IPv6 UUID.
+
+A NIC can be named by policy without being in a port group: an IP address
+group is an OVN address set. The NIC's IPv4/IPv6 addresses are matched
+against the Address_Set table, and every address set containing an address
+is used as a peer. A NIC that has no port group and no address set is not
+automatically remote. A UUID that is an atlas_port, a malformed UUID, or
+two endpoints that cannot be resolved is an error, not an allow.
 """
 
 import csv
 import io
+import ipaddress
 import json
 import logging
 import os
@@ -748,6 +756,105 @@ def fetch_port_set_address_sets(info, uuids, timeout):
     return payload
 
 
+def parse_address_sets(text):
+    """OVN Address_Set rows: name,addresses. Only address_set_<uuid>.
+
+    Port-group MAC sets (port_group_<uuid>_mac) are not IP address groups
+    and are ignored.
+    """
+    found = {}
+    reader = csv.reader(io.StringIO(text or ""))
+    for row in reader:
+        if len(row) < 2:
+            continue
+        name = row[0].strip()
+        if not name.startswith("address_set_"):
+            continue
+        uid = pg_uuid(name)
+        if not UUID_RE.fullmatch(uid):
+            continue
+        addresses = " ".join(item.strip() for item in row[1:] if item.strip())
+        found[uid] = addresses.split()
+    return found
+
+
+def fetch_address_sets(info, timeout):
+    """All OVN IP address sets, for matching NIC addresses to peers."""
+    LOG.info("address set table")
+    _rc, text, _err = ovn_commands(
+        info, "nb",
+        [["--columns=name,addresses", "list", "Address_Set"]], timeout)
+    found = parse_address_sets(text)
+    LOG.info("address set table ready=%s", len(found))
+    return found
+
+
+def address_set_has_ip(addresses, ip):
+    """True when ip is one address, inside a CIDR, or inside a range."""
+    try:
+        want = ipaddress.ip_address(str(ip or "").strip())
+    except ValueError:
+        return False
+    for token in addresses or []:
+        token = str(token or "").strip().strip('"')
+        if not token:
+            continue
+        try:
+            if "/" in token:
+                net = ipaddress.ip_network(token, strict=False)
+                if want.version == net.version and want in net:
+                    return True
+            elif "-" in token:
+                lo_text, hi_text = token.split("-", 1)
+                lo = ipaddress.ip_address(lo_text.strip())
+                hi = ipaddress.ip_address(hi_text.strip())
+                if (want.version == lo.version == hi.version
+                        and int(lo) <= int(want) <= int(hi)):
+                    return True
+            elif want == ipaddress.ip_address(token):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def address_sets_for_ips(address_map, ips):
+    """Address-set UUIDs whose addresses contain any of these NIC IPs."""
+    found = []
+    for ip in ips or []:
+        ip = str(ip or "").strip()
+        if not ip:
+            continue
+        for uid, addresses in (address_map or {}).items():
+            if uid not in found and address_set_has_ip(addresses, ip):
+                found.append(uid)
+    return found
+
+
+def idf_entity_exists(info, entity, uid, timeout):
+    """True when IDF has this entity UUID (used to catch atlas_port ids)."""
+    binary = idfcli_bin()
+    if not binary:
+        return False
+    _rc, text, _err = _run(
+        [binary, "get", "entity", "-e", entity, "-k", uid, "-o", "json"],
+        timeout)
+    payload = _json_loads(text)
+    entities = []
+    if isinstance(payload, dict):
+        raw = payload.get("entity") or []
+        entities = raw if isinstance(raw, list) else [raw]
+    want = str(uid or "").strip().lower()
+    for ent in entities:
+        if not isinstance(ent, dict):
+            continue
+        guid = ent.get("entity_guid") or {}
+        got = str(guid.get("entity_id") or "").strip().lower()
+        if not want or got == want:
+            return True
+    return False
+
+
 def _attr_values(entity, name):
     for item in (entity or {}).get("attribute_data_map") or []:
         if item.get("name") != name:
@@ -766,15 +873,18 @@ def _nic_from_idf_text(text, nic):
     if isinstance(payload, dict):
         raw = payload.get("entity") or []
         entities = raw if isinstance(raw, list) else [raw]
+    want = str(nic or "").strip().lower()
     for entity in entities:
         if not isinstance(entity, dict):
+            continue
+        guid = entity.get("entity_guid") or {}
+        got = str(guid.get("entity_id") or "").strip().lower()
+        if want and got and got != want:
             continue
         mac = ""
         for item in _attr_values(entity, "mac_address"):
             mac = item.lower()
             break
-        if not mac and not _attr_values(entity, "ipv4_addresses"):
-            continue
         return {
             "mac": mac,
             "ipv4": _attr_values(entity, "ipv4_addresses"),
@@ -1120,24 +1230,58 @@ def matching_acls(nb_rows, owners, direction, peer_sets, proto, port,
     return found
 
 
+def endpoint_state(facts, port_sets, addr_sets, atlas_port=False):
+    """local, remote, or invalid for one --src/--dst argument.
+
+    A NIC with no port group is still local when IDF knows it or an OVN
+    address set contains its address. Only a NIC with none of those is
+    remote. An atlas_port UUID is never a valid NIC argument.
+    """
+    if atlas_port:
+        return "invalid"
+    if facts or port_sets or addr_sets:
+        return "local"
+    return "remote"
+
+
+def check_endpoint_states(src, dst, src_state, dst_state):
+    bad = [
+        label for label, state in (("--src", src_state), ("--dst", dst_state))
+        if state == "invalid"]
+    if bad:
+        raise SystemExit(
+            "%s must be a virtual_nic UUID, not an atlas_port UUID" %
+            " and ".join(bad))
+    if src_state == "remote" and dst_state == "remote":
+        raise SystemExit(
+            "neither %s nor %s is a local virtual_nic; "
+            "pass virtual_nic UUIDs, not atlas_port UUIDs" % (src, dst))
+
+
 def traffic_verdict(nb_rows, src_sets, dst_sets, src_addr, dst_addr,
-                    proto, port, family="ip4"):
-    src_remote = not src_sets
-    dst_remote = not dst_sets
+                    proto, port, family="ip4", src_state=None, dst_state=None):
+    if src_state is None:
+        src_state = "local" if (src_sets or src_addr) else "remote"
+    if dst_state is None:
+        dst_state = "local" if (dst_sets or dst_addr) else "remote"
+    src_remote = src_state == "remote"
+    dst_remote = dst_state == "remote"
+    src_stage = bool(src_sets)
+    dst_stage = bool(dst_sets)
     outgoing = None
     incoming = None
-    if not src_remote:
+    if src_stage:
         outgoing = _pick_winner(matching_acls(
             nb_rows, src_sets, "from-lport", set(dst_sets) | set(dst_addr),
             proto, port, remote_peer=dst_remote, family=family))
-    if not dst_remote:
+    if dst_stage:
         incoming = _pick_winner(matching_acls(
             nb_rows, dst_sets, "to-lport", set(src_sets) | set(src_addr),
             proto, port, remote_peer=src_remote, family=family))
     effects = []
-    if not src_remote:
+    if src_stage:
         effects.append(_stage_effect(outgoing))
-    if not dst_remote:
+    if dst_stage:
         effects.append(_stage_effect(incoming))
     verdict = "deny" if "deny" in effects else "allow"
     return outgoing, incoming, verdict, src_remote, dst_remote
@@ -1295,6 +1439,9 @@ def traffic_main(info, args):
         raise SystemExit("traffic check needs --proto tcp, udp, or icmp")
     if not args.src or not args.dst or args.port is None:
         raise SystemExit("traffic check needs --src, --dst, --port, and --proto")
+    for label, value in (("--src", args.src), ("--dst", args.dst)):
+        if not UUID_RE.fullmatch(str(value or "").strip()):
+            raise SystemExit("%s must be a virtual_nic UUID: %s" % (label, value))
     atlas_map = fetch_idf_port_sets(info, min(int(args.timeout), 300))
     src_sets = port_sets_for_nic(atlas_map, args.src)
     dst_sets = port_sets_for_nic(atlas_map, args.dst)
@@ -1308,16 +1455,57 @@ def traffic_main(info, args):
     mac_thread, mac_box = _spawn(
         fetch_nic_macs, (info, [args.src, args.dst], min(int(args.timeout), 120)))
     nb_rows = load_acls_for_port_sets(info, wanted, min(int(args.timeout), 180))
+    address_sets = fetch_address_sets(info, min(int(args.timeout), 180))
     address_map = _join(addr_thread, addr_box)
     macs = _join(mac_thread, mac_box)
+    src_facts = (macs or {}).get(str(args.src).strip().lower()) or {}
+    dst_facts = (macs or {}).get(str(args.dst).strip().lower()) or {}
+    src_addr_by_family = {
+        "ip4": address_sets_for_ips(address_sets, src_facts.get("ipv4") or []),
+        "ip6": address_sets_for_ips(address_sets, src_facts.get("ipv6") or []),
+    }
+    dst_addr_by_family = {
+        "ip4": address_sets_for_ips(address_sets, dst_facts.get("ipv4") or []),
+        "ip6": address_sets_for_ips(address_sets, dst_facts.get("ipv6") or []),
+    }
+    src_atlas = False
+    dst_atlas = False
+    if not src_facts and not src_sets:
+        src_atlas = idf_entity_exists(
+            info, "atlas_port", args.src, min(int(args.timeout), 60))
+    if not dst_facts and not dst_sets:
+        dst_atlas = idf_entity_exists(
+            info, "atlas_port", args.dst, min(int(args.timeout), 60))
+    src_state = endpoint_state(
+        src_facts, src_sets,
+        src_addr_by_family["ip4"] + src_addr_by_family["ip6"],
+        atlas_port=src_atlas)
+    dst_state = endpoint_state(
+        dst_facts, dst_sets,
+        dst_addr_by_family["ip4"] + dst_addr_by_family["ip6"],
+        atlas_port=dst_atlas)
+    check_endpoint_states(args.src, args.dst, src_state, dst_state)
+    for label, uid, state in (
+            ("--src", args.src, src_state), ("--dst", args.dst, dst_state)):
+        if state == "remote":
+            sys.stderr.write(
+                "warning: %s %s is not a local virtual_nic; "
+                "treating it as remote\n" % (label, uid))
     planned = []
     hints = []
     for family in families_for(macs, args.src, args.dst):
+        src_addr = _family_addrs(address_map, src_sets, family)
+        dst_addr = _family_addrs(address_map, dst_sets, family)
+        for uid in src_addr_by_family[family]:
+            if uid not in src_addr:
+                src_addr.append(uid)
+        for uid in dst_addr_by_family[family]:
+            if uid not in dst_addr:
+                dst_addr.append(uid)
         outgoing, incoming, verdict, src_remote, dst_remote = traffic_verdict(
-            nb_rows, src_sets, dst_sets,
-            _family_addrs(address_map, src_sets, family),
-            _family_addrs(address_map, dst_sets, family),
-            proto, args.port, family=family)
+            nb_rows, src_sets, dst_sets, src_addr, dst_addr,
+            proto, args.port, family=family,
+            src_state=src_state, dst_state=dst_state)
         planned.append((family, outgoing, incoming, verdict, src_remote, dst_remote))
         for rec in (outgoing, incoming):
             hint = acl_hint((rec or {}).get("acl"))
@@ -1420,6 +1608,89 @@ def self_test():
     _stage, pri, cookies, actions = _sb_hits(allow, flows)
     if pri != 2050 or cookies != [0xaaaaaaaa] or "reg8[16]" not in actions[0]:
         raise SystemExit("sb hits %s %s %s" % (pri, cookies, actions))
+
+    src_as = "936e82d5-25dc-5efa-8fa1-dbe292f3ca93"
+    dst_as = "9c44348d-1dcc-5e20-bd00-332ec3aa5c62"
+    as_text = (
+        "address_set_936e82d5_25dc_5efa_8fa1_dbe292f3ca93,192.168.2.34/32\n"
+        "address_set_2aa2b511_a429_53ab_9ec5_657e02623f18,"
+        "192.168.2.34/32 192.168.2.7/32\n"
+        "port_group_54ac7ad0_1d90_561f_a5e6_8f324c78bed0_mac,"
+        "50:6b:8d:02:23:57\n")
+    parsed = parse_address_sets(as_text)
+    if parsed.get(src_as) != ["192.168.2.34/32"]:
+        raise SystemExit("address set parse: %s" % parsed)
+    if "54ac7ad0-1d90-561f-a5e6-8f324c78bed0" in parsed:
+        raise SystemExit("port group mac set parsed as address set")
+    if not address_set_has_ip(["192.168.2.0/24"], "192.168.2.34"):
+        raise SystemExit("address set cidr")
+    if address_set_has_ip(["192.168.2.34/32"], "192.168.2.7"):
+        raise SystemExit("address set excluded ip")
+    if not address_set_has_ip(
+            ["192.168.2.10-192.168.2.20"], "192.168.2.15"):
+        raise SystemExit("address set range")
+    if not address_set_has_ip(["2001:db8::1"], "2001:db8::1"):
+        raise SystemExit("address set ipv6")
+    allow_8000 = {
+        "acl": "c0166395-604d-40b5-a874-be446b41ce4d",
+        "priority": "1050", "direction": "to-lport", "action": "allow-related",
+        "label": 98424,
+        "match": (
+            "ip4 && (ip4.src == $address_set_%s) && "
+            "((ip.proto == 6 && (tcp.dst == 8000))) && "
+            "outport == @port_group_%s && ip4.dst == $address_set_%s"
+            % (src_as.replace("-", "_"), dst_set.replace("-", "_"),
+               dst_as.replace("-", "_"))),
+    }
+    default_drop = {
+        "acl": "d250bea6-da90-4e0b-9daa-39d09a5223dc",
+        "priority": "1045", "direction": "to-lport", "action": "drop",
+        "label": 229498,
+        "match": (
+            "ip4 && outport == @port_group_%s && ip4.dst == $address_set_%s"
+            % (dst_set.replace("-", "_"), dst_as.replace("-", "_"))),
+    }
+    rows = [allow_8000, default_drop]
+    _out, inc, verdict, sr, dr = traffic_verdict(
+        rows, [], [dst_set], [src_as], [dst_as], "tcp", 8000,
+        family="ip4", src_state="local", dst_state="local")
+    if verdict != "allow" or not (inc or {}).get("acl", "").startswith("c0166395"):
+        raise SystemExit("address-group source was not allowed: %s" % inc)
+    if sr or dr:
+        raise SystemExit("address-group endpoint was treated as remote")
+    for proto, port in (("tcp", 9000), ("udp", 9000)):
+        _out, inc, verdict, _sr, _dr = traffic_verdict(
+            rows, [], [dst_set], [src_as], [dst_as], proto, port,
+            family="ip4", src_state="local", dst_state="local")
+        if verdict != "deny" or not (inc or {}).get("acl", "").startswith("d250bea6"):
+            raise SystemExit(
+                "address-group source %s/%s was not denied: %s" % (proto, port, inc))
+    _out, inc, verdict, _sr, _dr = traffic_verdict(
+        rows, [], [dst_set], [], [dst_as], "tcp", 8000,
+        family="ip4", src_state="local", dst_state="local")
+    if verdict != "deny":
+        raise SystemExit("excluded address-group source was allowed")
+    _out, inc, verdict, sr, _dr = traffic_verdict(
+        rows, [], [dst_set], [], [dst_as], "tcp", 8000,
+        family="ip4", src_state="remote", dst_state="local")
+    if verdict != "deny" or not sr:
+        raise SystemExit("remote source was not evaluated as remote")
+    if endpoint_state({}, [], [], atlas_port=True) != "invalid":
+        raise SystemExit("atlas port endpoint state")
+    if endpoint_state({"mac": "aa"}, [], []) != "local":
+        raise SystemExit("local endpoint state")
+    if endpoint_state({}, [], []) != "remote":
+        raise SystemExit("remote endpoint state")
+    if endpoint_state({}, [], [src_as]) != "local":
+        raise SystemExit("address-group endpoint state")
+    for bad_src, bad_dst in (
+            ("invalid", "local"), ("local", "invalid"), ("remote", "remote")):
+        try:
+            check_endpoint_states(src_set, dst_set, bad_src, bad_dst)
+        except SystemExit:
+            pass
+        else:
+            raise SystemExit("bad endpoint states produced a verdict")
     print("self-test ok")
 
 
