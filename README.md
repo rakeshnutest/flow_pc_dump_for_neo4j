@@ -6,9 +6,16 @@
 |---|---|---|---|
 | **PCVM** | `flow_pc_dump.py` | Collect only (raw stdout/tarballs): idfcli, atlas_cli, flow_cli/kratos policy.list+get, AHV Gateway OVS, CMSP OVN | system `python3` on the PC (no Flow venv) |
 | **PCVM** | `vm_host_collect.py` | Dump one JSON: VM, IP, NIC, host, cluster | `python3 vm_host_collect.py` → `/tmp/vms.json` |
+| **PCVM** | `ip_vm_lookup.py` | VM, NIC, VPC, subnet, and MAC for one or more IPs | `python3 ip_vm_lookup.py <ip> [<ip> ...] [--verbose] [-o json]` |
 | **This workstation** | `flow_pc_process.py` | Convert/enrich the dump, optional ClickHouse ingest | `python3 flow_pc_process.py --dump_dir …` |
 | **This workstation** | `vm_host_inventory.py` | Same inventory from processed dump JSON | `python3 vm_host_inventory.py --dump_dir …` |
 | **This workstation** (not run by hand) | `flow_pc_map.py` | Maps `idfcli/` (and `policy_get.json`) into `policies.json` / AG / SG / EG / VMs | imported by `flow_pc_process.py` |
+
+`ip_vm_lookup.py` prints compact TSV by default:
+`ip vm nic_uuid mac subnet vpc`. VLAN subnets report `basic_vlan` or
+`advanced_vlan` in the `vpc` column. Use `--verbose` for all UUID/type
+columns, `--no-header` for data rows only, or `-o json` / `--json` for full
+per-IP match details.
 
 Copy `flow_pc_dump.py` and `vm_host_collect.py` to the PC. Do **not** copy `flow_pc_process.py` or `flow_pc_map.py`.
 
