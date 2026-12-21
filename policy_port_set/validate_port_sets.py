@@ -20,7 +20,10 @@ SMSP reads both from idfcli inside the flow cluster and uses the Atlas
 ZK scope UUIDs.
 
 Standalone. One file, stdlib only. Nothing is written to disk.
-Stdout is only mismatch rows, tab-separated:
+Stdout starts with two readable sections: every Atlas port set, then the
+policy-matched port sets with the NIC UUIDs currently attached in Atlas.
+The mismatch rows follow, tab-separated. --json emits the same report as
+one JSON object instead.
 
   mismatch  port_set  policy  nic_mismatch
 
@@ -43,6 +46,8 @@ ZK scope UUIDs. CMSP uses the local idfcli and zkcat.
   python3 validate_port_sets.py --idf_cli
   python3 validate_port_sets.py --idf_cli --port-set-entity port_set
   python3 validate_port_sets.py --port-set-entity atlas_port_set
+  python3 validate_port_sets.py --json
+  python3 validate_port_sets.py --idf-cli --json
   python3 validate_port_sets.py --self-test
   panacea_cli validate_port_sets.py
   panacea_cli validate_port_sets.py --self-test
@@ -1966,6 +1971,116 @@ def missing_address_sets(matched, address_map):
     return rows
 
 
+def _nic_text(nics):
+    values = [str(nic) for nic in (nics or []) if nic]
+    return ",".join(values) if values else "-"
+
+
+def atlas_port_set_rows(idf_map):
+    """Atlas inventory with the NIC UUIDs currently attached to each port set."""
+    rows = []
+    for uid in sorted(idf_map or {}):
+        rec = (idf_map or {}).get(uid) or {}
+        nics = [str(nic) for nic in (rec.get("nics") or []) if nic]
+        rows.append({
+            "port_set": uid,
+            "name": rec.get("name") or "-",
+            "nic_count": len(nics),
+            "nic_uuids": nics,
+        })
+    return rows
+
+
+def matched_port_set_rows(idf_map, matched):
+    """Policy-matched port sets and their currently attached NIC UUIDs."""
+    rows = []
+    ordered = sorted(
+        matched or [],
+        key=lambda rec: (
+            str(rec.get("policy") or ""), str(rec.get("port_set") or "")))
+    for rec in ordered:
+        uid = str(rec.get("port_set") or "")
+        atlas = (idf_map or {}).get(uid) or {}
+        nics = [str(nic) for nic in (atlas.get("nics") or []) if nic]
+        rows.append({
+            "port_set": uid,
+            "policy": rec.get("policy") or "-",
+            "atlas_name": atlas.get("name") or "-",
+            "nic_count": len(nics),
+            "nic_uuids": nics,
+        })
+    return rows
+
+
+def write_details(idf_map, matched, handle):
+    """Readable Atlas inventory and policy/NIC match tables.
+
+    NICs are the addresses currently attached to the Atlas port set. This
+    reports them; it does not claim a separate NIC-membership check.
+    """
+    writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+    atlas_rows = atlas_port_set_rows(idf_map)
+    matched_rows = matched_port_set_rows(idf_map, matched)
+
+    handle.write("Atlas port sets (atlas_port_sets=%d):\n" % len(atlas_rows))
+    writer.writerow(("port_set", "name", "nic_count", "nic_uuids"))
+    for rec in atlas_rows:
+        writer.writerow((
+            rec["port_set"], rec["name"], rec["nic_count"],
+            _nic_text(rec["nic_uuids"])))
+
+    nic_matches = sum(rec["nic_count"] for rec in matched_rows)
+    handle.write(
+        "\nPolicy-matched port sets and NICs "
+        "(matched_port_sets=%d nic_matches=%d):\n" % (
+            len(matched_rows), nic_matches))
+    writer.writerow(("port_set", "policy", "atlas_name", "nic_count", "nic_uuids"))
+    for rec in matched_rows:
+        writer.writerow((
+            rec["port_set"], rec["policy"], rec["atlas_name"],
+            rec["nic_count"], _nic_text(rec["nic_uuids"])))
+
+
+def json_report(policy_source, policies, idf_map, matched, rows, address_map):
+    """Full validation result as JSON-serializable dictionaries."""
+    atlas_rows = atlas_port_set_rows(idf_map)
+    matched_rows = matched_port_set_rows(idf_map, matched)
+    mismatch_rows_json = [
+        {column: row.get(column, "") for column in COLUMNS}
+        for row in (rows or [])
+    ]
+    return {
+        "summary": {
+            "policy_source": policy_source,
+            "policies": len(policies or []),
+            "atlas_port_sets": len(atlas_rows),
+            "matched_port_sets": len(matched_rows),
+            "nic_matches": sum(rec["nic_count"] for rec in matched_rows),
+            "address_sets": len(address_map or {}),
+            "mismatches": len(mismatch_rows_json),
+        },
+        "atlas_port_sets": atlas_rows,
+        "policy_matched_port_sets": matched_rows,
+        "mismatches": mismatch_rows_json,
+    }
+
+
+def write_json_report(policy_source, policies, idf_map, matched, rows,
+                     address_map, handle):
+    json.dump(
+        json_report(
+            policy_source, policies, idf_map, matched, rows, address_map),
+        handle, indent=2)
+    handle.write("\n")
+
+
+def _render_details(idf_map, matched):
+    import io
+    buf = io.StringIO()
+    write_details(idf_map, matched, buf)
+    return buf.getvalue()
+
+
 def write_rows(rows, handle):
     writer = csv.DictWriter(
         handle, fieldnames=COLUMNS, delimiter="\t", lineterminator="\n",
@@ -2067,6 +2182,43 @@ def self_test():
     present = [rec for rec in matched if rec["port_set"] == other_hash]
     if not present:
         raise SystemExit("matched port set was not kept for the address set")
+    details = _render_details(idf_map, matched)
+    if "Atlas port sets (atlas_port_sets=4):" not in details:
+        raise SystemExit("atlas port-set detail missing: %s" % details)
+    if ("Policy-matched port sets and NICs "
+            "(matched_port_sets=1 nic_matches=1):") not in details:
+        raise SystemExit("NIC match detail missing: %s" % details)
+    if "kept" not in details or "n1" not in details:
+        raise SystemExit("Atlas name or NIC uuid missing: %s" % details)
+    report = json_report("flow_cli", [policy], idf_map, matched, rows, {})
+    summary = report["summary"]
+    if summary != {
+            "policy_source": "flow_cli",
+            "policies": 1,
+            "atlas_port_sets": 4,
+            "matched_port_sets": 1,
+            "nic_matches": 1,
+            "address_sets": 0,
+            "mismatches": len(rows),
+    }:
+        raise SystemExit("JSON summary: %s" % summary)
+    if report["policy_matched_port_sets"] != [{
+            "port_set": other_hash,
+            "policy": "T",
+            "atlas_name": "kept",
+            "nic_count": 1,
+            "nic_uuids": ["n1"],
+    }]:
+        raise SystemExit("JSON NIC match: %s" % report["policy_matched_port_sets"])
+    if {row["mismatch"] for row in report["mismatches"]} != {
+            "computed_without_idf", "idf_without_computed"}:
+        raise SystemExit("JSON mismatches: %s" % report["mismatches"])
+    import io
+    json_buf = io.StringIO()
+    write_json_report(
+        "flow_cli", [policy], idf_map, matched, rows, {}, json_buf)
+    if json.loads(json_buf.getvalue()) != report:
+        raise SystemExit("JSON output did not round-trip")
     gaps = missing_address_sets(present, {})
     if len(gaps) != 1 or gaps[0]["mismatch"] != "address_set_missing":
         raise SystemExit("address set gap: %s" % gaps)
@@ -2427,9 +2579,13 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description=(
             "Validate policy port_set hashes against idfcli port_set. "
-            "Prints mismatch rows only. Writes no JSON."))
+            "Prints readable tables by default, or one JSON object with --json. "
+            "Writes no files."))
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument(
+        "--json", action="store_true",
+        help="Write summary, Atlas port sets, policy/NIC matches, and mismatches as JSON.")
     parser.add_argument(
         "--include-project", action="store_true",
         help="Accepted for older command lines. A non-default project is always part of the hash.")
@@ -2588,10 +2744,14 @@ def main():
     LOG.info(
         "policies=%s idf_port_sets=%s mismatches=%s address_sets=%s",
         len(policies), len(idf_map), len(rows), len(address_map))
-    if not rows:
-        return 0
-    write_rows(rows, sys.stdout)
-    return 1
+    if args.json:
+        write_json_report(
+            backend, policies, idf_map, matched, rows, address_map, sys.stdout)
+    else:
+        write_details(idf_map, matched, sys.stdout)
+        sys.stdout.write("\nMismatches (mismatches=%d):\n" % len(rows))
+        write_rows(rows, sys.stdout)
+    return 1 if rows else 0
 
 
 if __name__ == "__main__":
