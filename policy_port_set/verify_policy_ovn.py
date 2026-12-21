@@ -1445,12 +1445,18 @@ def fetch_idf_rows(info, entities, timeout, required=True):
 
 
 
-EG_KUBE_SELECT = {4, 5, 6, 7}
-EG_ADDRESS_SELECT = {8, 9, 10}
+# network_entity_group.allowed_entity_select_type_enums values:
+#   0-2: VM/subnet/VPC category selectors
+#   3-6: kKubeClusterByUuid, kKubeNamespaceByName, kKubePodsByLabels,
+#        kKubeServiceByName
+#   7-9: kAddressGroupByUuid, kAddressGroupByValue, kAddressGroupByFqdn
+# Keep these aligned with the IDF select-type enum; 7 is an address group.
+EG_KUBE_SELECT = {3, 4, 5, 6}
+EG_ADDRESS_SELECT = {7, 8, 9}
 
 
 def _eg_flags_from_row(row):
-    """Kube select types are 4-7. Address-group select types are 8-10."""
+    """Kube select types are 3-6. Address-group select types are 7-9."""
     raw = (row or {}).get("allowed_entity_select_type_enums") or []
     if not isinstance(raw, list):
         raw = [raw]
@@ -3870,6 +3876,20 @@ def maybe_forward(argv):
 
 
 def self_test():
+    for select_type in (7, 8, 9):
+        flags = _eg_flags_from_row(
+            {"allowed_entity_select_type_enums": [select_type]})
+        if flags != (True, False):
+            raise SystemExit(
+                "address-group select type %s misclassified: %s" % (
+                    select_type, flags))
+    for select_type in (3, 4, 5, 6):
+        flags = _eg_flags_from_row(
+            {"allowed_entity_select_type_enums": [select_type]})
+        if flags != (False, True):
+            raise SystemExit(
+                "kube select type %s misclassified: %s" % (
+                    select_type, flags))
     groups = {
         "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
