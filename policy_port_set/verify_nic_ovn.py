@@ -10,10 +10,13 @@ Copy it to any Prism Central VM and run it there. A follower copies this
 file to the leader over the cluster SSH key and prints the leader output.
 
   python3 verify_nic_ovn.py --src <nic-uuid> --dst <nic-uuid> --port 22 --proto tcp
+  python3 verify_nic_ovn.py --dst <nic-uuid>
   python3 verify_nic_ovn.py --self-test
 
 --proto is tcp, udp, or icmp. --port is the destination port, or the ICMP
-type. Both NICs are virtual_nic UUIDs.
+type. Both NICs are virtual_nic UUIDs. With only --dst (or only --src), no
+traffic verdict is attempted: the script prints that NIC's current MAC/IP
+and every incoming and outgoing ACL on its port sets.
 
 Stdout starts with the current source and destination NIC MAC/IP addresses
 and the OVN address sets that contain those addresses. It then lists every
@@ -1399,6 +1402,22 @@ def directional_acls(nb_rows, owners, direction):
         found, key=lambda rec: _prio_num(rec.get("priority")), reverse=True)
 
 
+def write_acl_group(handle, label, rows, host):
+    handle.write("%s acls=%s\n" % (label, len(rows)))
+    for rec in rows:
+        handle.write("OVN NB %s: %s\n" % (label, json.dumps({
+            "acl": rec.get("acl") or "",
+            "priority": rec.get("priority") or "",
+            "direction": rec.get("direction") or "",
+            "action": rec.get("action") or "",
+            "label": rec.get("label") or 0,
+            "match": rec.get("match") or "",
+            "port_set": acl_owner(rec),
+            "effect": _stage_effect(rec),
+            "ovs_host": host,
+        }, separators=(",", ":"))))
+
+
 def write_directional_acls(nb_rows, src_sets, dst_sets, hosts, macs,
                            src, dst, handle):
     """Every source from-lport ACL and every destination to-lport ACL.
@@ -1410,20 +1429,17 @@ def write_directional_acls(nb_rows, src_sets, dst_sets, hosts, macs,
             ("source outgoing", src_sets, "from-lport", src),
             ("destination incoming", dst_sets, "to-lport", dst)):
         rows = directional_acls(nb_rows, owners, direction)
-        handle.write("%s acls=%s\n" % (label, len(rows)))
-        host = host_for(hosts, nic, _mac_of(macs, nic))
-        for rec in rows:
-            handle.write("OVN NB %s: %s\n" % (label, json.dumps({
-                "acl": rec.get("acl") or "",
-                "priority": rec.get("priority") or "",
-                "direction": rec.get("direction") or "",
-                "action": rec.get("action") or "",
-                "label": rec.get("label") or 0,
-                "match": rec.get("match") or "",
-                "port_set": acl_owner(rec),
-                "effect": _stage_effect(rec),
-                "ovs_host": host,
-            }, separators=(",", ":"))))
+        write_acl_group(
+            handle, label, rows, host_for(hosts, nic, _mac_of(macs, nic)))
+
+
+def write_nic_acls(nb_rows, nic_sets, hosts, macs, nic, handle):
+    """Every incoming and outgoing ACL for one NIC's port sets."""
+    host = host_for(hosts, nic, _mac_of(macs, nic))
+    for label, direction in (
+            ("incoming", "to-lport"), ("outgoing", "from-lport")):
+        rows = directional_acls(nb_rows, nic_sets, direction)
+        write_acl_group(handle, label, rows, host)
 
 
 def write_traffic(src, dst, proto, port, outgoing, incoming, verdict,
@@ -1498,12 +1514,53 @@ def _join(thread, box):
     return box.get("value")
 
 
+def nic_acl_main(info, args, role, nic):
+    """One-NIC mode: current identity plus every incoming/outgoing ACL."""
+    if not UUID_RE.fullmatch(str(nic or "").strip()):
+        raise SystemExit("--%s must be a virtual_nic UUID: %s" % (role, nic))
+    timeout = min(int(args.timeout), 300)
+    atlas_map = fetch_idf_port_sets(info, timeout)
+    nic_sets = port_sets_for_nic(atlas_map, nic)
+    LOG.info("nic port sets %s=%s", role, len(nic_sets))
+    mac_thread, mac_box = _spawn(
+        fetch_nic_macs, (info, [nic], min(int(args.timeout), 120)))
+    nb_rows = load_acls_for_port_sets(info, nic_sets, timeout)
+    address_sets = fetch_address_sets(info, min(int(args.timeout), 180))
+    macs = _join(mac_thread, mac_box)
+    facts = (macs or {}).get(str(nic).strip().lower()) or {}
+    addr_by_family = {
+        "ip4": address_sets_for_ips(address_sets, facts.get("ipv4") or []),
+        "ip6": address_sets_for_ips(address_sets, facts.get("ipv6") or []),
+    }
+    addr_all = []
+    for family in ("ip4", "ip6"):
+        for uid in addr_by_family[family]:
+            if uid not in addr_all:
+                addr_all.append(uid)
+    if not facts and not nic_sets and not addr_all:
+        if idf_entity_exists(info, "atlas_port", nic, min(int(args.timeout), 60)):
+            raise SystemExit(
+                "--%s must be a virtual_nic UUID, not an atlas_port UUID" % role)
+        if not idf_entity_exists(
+                info, "virtual_nic", nic, min(int(args.timeout), 60)):
+            raise SystemExit(
+                "--%s is not a local virtual_nic UUID: %s" % (role, nic))
+    write_endpoint(sys.stdout, role, nic, macs, addr_all)
+    _flows, hosts = load_flows_and_hosts(
+        info, [], [_mac_of(macs, nic)], min(int(args.timeout), 180))
+    write_nic_acls(nb_rows, nic_sets, hosts, macs, nic, sys.stdout)
+    sys.stdout.flush()
+    return 0
+
+
 def traffic_main(info, args):
     proto = str(args.proto or "").strip().lower()
+    if not args.src or not args.dst or args.port is None or not proto:
+        raise SystemExit(
+            "traffic check needs --src, --dst, --port, and --proto; "
+            "or pass only --dst (or only --src) to list one NIC's ACLs")
     if proto not in ("tcp", "udp", "icmp"):
         raise SystemExit("traffic check needs --proto tcp, udp, or icmp")
-    if not args.src or not args.dst or args.port is None:
-        raise SystemExit("traffic check needs --src, --dst, --port, and --proto")
     for label, value in (("--src", args.src), ("--dst", args.dst)):
         if not UUID_RE.fullmatch(str(value or "").strip()):
             raise SystemExit("%s must be a virtual_nic UUID: %s" % (label, value))
@@ -1722,6 +1779,15 @@ def self_test():
         raise SystemExit("source outgoing ACL list missing")
     if "destination incoming acls=1" not in acls_text:
         raise SystemExit("destination incoming ACL list missing")
+    one_buf = io.StringIO()
+    write_nic_acls(
+        [generic, allow, ip6_specific], [src_set, dst_set], {}, facts,
+        dst_nic, one_buf)
+    one_text = one_buf.getvalue()
+    if "incoming acls=1" not in one_text:
+        raise SystemExit("single-NIC incoming ACL list missing")
+    if "outgoing acls=2" not in one_text:
+        raise SystemExit("single-NIC outgoing ACL list missing")
 
     src_as = "936e82d5-25dc-5efa-8fa1-dbe292f3ca93"
     dst_as = "9c44348d-1dcc-5e20-bd00-332ec3aa5c62"
@@ -1811,13 +1877,22 @@ def self_test():
 def parse_args(argv):
     import argparse
     parser = argparse.ArgumentParser(
-        description="Allow or deny between two NICs from the port groups they belong to.")
+        description="Show live NIC IPs and OVN ACLs; with both NICs, protocol, "
+                    "and port, also print the traffic verdict.")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--src", default="")
-    parser.add_argument("--dst", default="")
-    parser.add_argument("--port", type=int, default=None)
-    parser.add_argument("--proto", default="")
+    parser.add_argument(
+        "--src", default="",
+        help="source virtual_nic UUID; alone, list its incoming/outgoing ACLs")
+    parser.add_argument(
+        "--dst", default="",
+        help="destination virtual_nic UUID; alone, list its "
+             "incoming/outgoing ACLs")
+    parser.add_argument(
+        "--port", type=int, default=None,
+        help="destination TCP/UDP port or ICMP type for verdict mode")
+    parser.add_argument(
+        "--proto", default="", help="tcp, udp, or icmp for verdict mode")
     parser.add_argument(
         "--all-acls", dest="all_acls", action="store_true", default=True,
         help="list every source from-lport ACL and destination to-lport ACL "
@@ -1837,6 +1912,11 @@ def main(argv=None):
         return 0
     maybe_forward(argv)
     info = detect_platform()
+    if not args.proto and args.port is None:
+        if args.dst and not args.src:
+            return nic_acl_main(info, args, "dst", args.dst)
+        if args.src and not args.dst:
+            return nic_acl_main(info, args, "src", args.src)
     return traffic_main(info, args)
 
 
