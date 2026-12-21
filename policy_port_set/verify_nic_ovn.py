@@ -15,10 +15,15 @@ file to the leader over the cluster SSH key and prints the leader output.
 --proto is tcp, udp, or icmp. --port is the destination port, or the ICMP
 type. Both NICs are virtual_nic UUIDs.
 
-Stdout is one block per address family the NICs actually have, IPv4 then
-IPv6. Each block starts with a traffic line, then the winning outgoing ACL
-and the winning incoming ACL. The last line of the block is verdict: allow
-or verdict: deny. An enforce drop denies. A monitor drop does not.
+Stdout starts with the current source and destination NIC MAC/IP addresses
+and the OVN address sets that contain those addresses. It then lists every
+source from-lport ACL and every destination to-lport ACL, highest priority
+first. --no-all-acls suppresses those full lists.
+
+One verdict block follows per address family the NICs actually have, IPv4
+then IPv6. Each block starts with a traffic line, then the winning outgoing
+ACL and the winning incoming ACL. The last line of the block is verdict:
+allow or verdict: deny. An enforce drop denies. A monitor drop does not.
 
 The Northbound JSON carries acl, priority, direction, action, label, match,
 port_set, effect, family, and ovs_host. ovs_host is the chassis hostname
@@ -1361,6 +1366,66 @@ def _family_addrs(address_map, uids, family):
     return found
 
 
+def endpoint_report(nic, facts, address_sets=None):
+    rec = (facts or {}).get(str(nic or "").strip().lower()) or {}
+    report = {
+        "nic": str(nic or "").strip().lower(),
+        "mac": str(rec.get("mac") or "").strip().lower(),
+        "ipv4": list(rec.get("ipv4") or []),
+        "ipv6": list(rec.get("ipv6") or []),
+    }
+    wanted = []
+    for uid in address_sets or []:
+        if uid and uid not in wanted:
+            wanted.append(uid)
+    if wanted:
+        report["address_sets"] = wanted
+    return report
+
+
+def write_endpoint(handle, role, nic, facts, address_sets=None):
+    handle.write("NIC %s: %s\n" % (
+        role, json.dumps(
+            endpoint_report(nic, facts, address_sets), separators=(",", ":"))))
+
+
+def directional_acls(nb_rows, owners, direction):
+    """All ACLs of one direction on the given port sets, highest first."""
+    owners = set(owners or [])
+    found = [
+        rec for rec in nb_rows or []
+        if rec.get("direction") == direction and acl_owner(rec) in owners]
+    return sorted(
+        found, key=lambda rec: _prio_num(rec.get("priority")), reverse=True)
+
+
+def write_directional_acls(nb_rows, src_sets, dst_sets, hosts, macs,
+                           src, dst, handle):
+    """Every source from-lport ACL and every destination to-lport ACL.
+
+    These are all Northbound rules on the two NICs' port sets. The winning
+    rule for the requested protocol/port is still printed by write_traffic.
+    """
+    for label, owners, direction, nic in (
+            ("source outgoing", src_sets, "from-lport", src),
+            ("destination incoming", dst_sets, "to-lport", dst)):
+        rows = directional_acls(nb_rows, owners, direction)
+        handle.write("%s acls=%s\n" % (label, len(rows)))
+        host = host_for(hosts, nic, _mac_of(macs, nic))
+        for rec in rows:
+            handle.write("OVN NB %s: %s\n" % (label, json.dumps({
+                "acl": rec.get("acl") or "",
+                "priority": rec.get("priority") or "",
+                "direction": rec.get("direction") or "",
+                "action": rec.get("action") or "",
+                "label": rec.get("label") or 0,
+                "match": rec.get("match") or "",
+                "port_set": acl_owner(rec),
+                "effect": _stage_effect(rec),
+                "ovs_host": host,
+            }, separators=(",", ":"))))
+
+
 def write_traffic(src, dst, proto, port, outgoing, incoming, verdict,
                   flows, hosts, handle, src_remote=False, dst_remote=False,
                   macs=None, family="ip4"):
@@ -1491,6 +1556,17 @@ def traffic_main(info, args):
             sys.stderr.write(
                 "warning: %s %s is not a local virtual_nic; "
                 "treating it as remote\n" % (label, uid))
+    src_addr_all = []
+    dst_addr_all = []
+    for family in ("ip4", "ip6"):
+        for uid in src_addr_by_family[family]:
+            if uid not in src_addr_all:
+                src_addr_all.append(uid)
+        for uid in dst_addr_by_family[family]:
+            if uid not in dst_addr_all:
+                dst_addr_all.append(uid)
+    write_endpoint(sys.stdout, "src", args.src, macs, src_addr_all)
+    write_endpoint(sys.stdout, "dst", args.dst, macs, dst_addr_all)
     planned = []
     hints = []
     for family in families_for(macs, args.src, args.dst):
@@ -1514,6 +1590,10 @@ def traffic_main(info, args):
     flows, hosts = load_flows_and_hosts(
         info, hints, [_mac_of(macs, args.src), _mac_of(macs, args.dst)],
         min(int(args.timeout), 180))
+    if getattr(args, "all_acls", False):
+        write_directional_acls(
+            nb_rows, src_sets, dst_sets, hosts, macs,
+            args.src, args.dst, sys.stdout)
     for family, outgoing, incoming, verdict, src_remote, dst_remote in planned:
         write_traffic(
             args.src, args.dst, proto, args.port, outgoing, incoming, verdict,
@@ -1608,6 +1688,40 @@ def self_test():
     _stage, pri, cookies, actions = _sb_hits(allow, flows)
     if pri != 2050 or cookies != [0xaaaaaaaa] or "reg8[16]" not in actions[0]:
         raise SystemExit("sb hits %s %s %s" % (pri, cookies, actions))
+
+    src_nic = "6189cceb-c06e-461e-6d82-9b293494298b"
+    dst_nic = "f5767dd3-5f8f-435a-7bfa-b50b5695f86a"
+    facts = {
+        src_nic: {"mac": "50:6b:8d:00:00:01", "ipv4": ["192.168.2.34"],
+                  "ipv6": []},
+        dst_nic: {"mac": "50:6b:8d:00:00:02", "ipv4": ["192.168.2.88"],
+                  "ipv6": []},
+    }
+    src_report = endpoint_report(src_nic, facts, ["as-1"])
+    if src_report.get("ipv4") != ["192.168.2.34"]:
+        raise SystemExit("endpoint ipv4 was not reported")
+    if src_report.get("address_sets") != ["as-1"]:
+        raise SystemExit("endpoint address sets were not reported")
+    endpoint_buf = io.StringIO()
+    write_endpoint(endpoint_buf, "src", src_nic, facts, ["as-1"])
+    if "192.168.2.34" not in endpoint_buf.getvalue():
+        raise SystemExit("endpoint output has no dynamic IP")
+    src_direction = directional_acls(
+        [generic, allow, ip6], [src_set], "from-lport")
+    if [rec["acl"] for rec in src_direction] != [ip6["acl"], allow["acl"],
+                                                 generic["acl"]]:
+        raise SystemExit("source outgoing ACLs not selected/sorted")
+    if directional_acls([generic, allow, ip6], [dst_set], "to-lport"):
+        raise SystemExit("destination incoming ACLs selected from source")
+    acls_buf = io.StringIO()
+    write_directional_acls(
+        [generic, allow, ip6_specific], [src_set], [dst_set], {}, facts,
+        src_nic, dst_nic, acls_buf)
+    acls_text = acls_buf.getvalue()
+    if "source outgoing acls=2" not in acls_text:
+        raise SystemExit("source outgoing ACL list missing")
+    if "destination incoming acls=1" not in acls_text:
+        raise SystemExit("destination incoming ACL list missing")
 
     src_as = "936e82d5-25dc-5efa-8fa1-dbe292f3ca93"
     dst_as = "9c44348d-1dcc-5e20-bd00-332ec3aa5c62"
@@ -1704,6 +1818,13 @@ def parse_args(argv):
     parser.add_argument("--dst", default="")
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--proto", default="")
+    parser.add_argument(
+        "--all-acls", dest="all_acls", action="store_true", default=True,
+        help="list every source from-lport ACL and destination to-lport ACL "
+             "(default)")
+    parser.add_argument(
+        "--no-all-acls", dest="all_acls", action="store_false",
+        help="omit the full source/destination ACL lists")
     return parser.parse_args(argv)
 
 
