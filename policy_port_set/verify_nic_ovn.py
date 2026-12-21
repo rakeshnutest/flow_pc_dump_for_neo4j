@@ -28,6 +28,11 @@ then IPv6. Each block starts with a traffic line, then the winning outgoing
 ACL and the winning incoming ACL. The last line of the block is verdict:
 allow or verdict: deny. An enforce drop denies. A monitor drop does not.
 
+A human-readable ACL table is printed at the bottom. It resolves port-set
+UUIDs to their IDF names and address-set UUIDs to their current IPs/CIDRs,
+and shows priority, action, protocol/ports, and full IPv4 or IPv6 source and
+destination addresses. The raw JSON above it is unchanged for scripting.
+
 The Northbound JSON carries acl, priority, direction, action, label, match,
 port_set, effect, family, and ovs_host. ovs_host is the chassis hostname
 for that NIC. The Southbound JSON carries stage, sb_priority, cookie,
@@ -63,6 +68,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 
 ZERO = "00000000-0000-0000-0000-000000000000"
@@ -126,6 +132,8 @@ PEER_SRC = re.compile(
 PEER_DST = re.compile(
     r"ip[46]\.dst == (?:@port_group_|@address_set_|\$address_set_)"
     r"([A-Za-z0-9_]+)")
+MATCH_SIDE_RE = re.compile(
+    r"ip[46]?\.(src|dst)\s*==\s*(\{[^{}]*\}|[^\s&)]+)", re.I)
 IPV4_RE = re.compile(r"(?:[0-9]+\.){3}[0-9]+")
 LEADER_YES_RE = re.compile(r"Currently leader(?:\s*\(Y/N\))?:\s*Yes")
 PRISM_LEADER_PATHS = (
@@ -484,7 +492,7 @@ def port_group_token(uid):
 
 
 def pg_uuid(token):
-    text = str(token or "").strip().strip('"').strip("@")
+    text = str(token or "").strip().strip('"').lstrip("@$")
     for prefix in ("port_group_", "address_set_"):
         if text.startswith(prefix):
             text = text[len(prefix):]
@@ -773,7 +781,7 @@ def parse_address_sets(text):
     found = {}
     reader = csv.reader(io.StringIO(text or ""))
     for row in reader:
-        if len(row) < 2:
+        if not row:
             continue
         name = row[0].strip()
         if not name.startswith("address_set_"):
@@ -1202,6 +1210,299 @@ def _pick_winner(rows):
     return drops[0] if drops else top[0]
 
 
+IP_PROTOCOLS = {
+    "1": "icmp",
+    "6": "tcp",
+    "17": "udp",
+    "47": "gre",
+    "50": "esp",
+    "51": "ah",
+    "58": "icmp6",
+    "112": "vrrp",
+    "132": "sctp",
+}
+PORT_MATCH_RE = re.compile(
+    r"\b(tcp|udp|sctp)\.(src|dst)\s*(==|!=|>=|<=|>|<)\s*"
+    r"(\{[^{}]*\}|[^\s&|)]+)", re.I)
+IP_PROTO_RE = re.compile(
+    r"\bip\.proto\s*==\s*(\{[^{}]*\}|[^\s&|)]+)", re.I)
+ICMP_FIELD_RE = re.compile(
+    r"\b(icmp6?)\.(type|code)\s*(==|!=|>=|<=|>|<)\s*"
+    r"(\{[^{}]*\}|[^\s&|)]+)", re.I)
+
+
+def _unique(items):
+    found = []
+    for item in items:
+        if item not in found:
+            found.append(item)
+    return found
+
+
+def _match_list(token):
+    """One match value, which may be a brace list, without duplicates."""
+    text = str(token or "").strip().strip('"')
+    if text.startswith("{") and text.endswith("}"):
+        return _unique([
+            item.strip().strip('"') for item in text[1:-1].split(",")
+            if item.strip()])
+    return [text] if text else []
+
+
+def _generated_address_set_ids(port_set_address_map, uid):
+    rec = (port_set_address_map or {}).get(str(uid or "").lower()) or {}
+    found = []
+    for key in ("ipv4", "ipv6"):
+        got = str(rec.get(key) or "").strip().lower()
+        if UUID_RE.fullmatch(got) and got != ZERO and got not in found:
+            found.append(got)
+    return found
+
+
+def _address_token_text(uid, address_sets, port_set_address_map):
+    """Resolve an address-set UUID to its live addresses, never invent them."""
+    uid = str(uid or "").strip().lower()
+    addresses = (address_sets or {}).get(uid)
+    if addresses is None:
+        generated = _generated_address_set_ids(port_set_address_map, uid)
+        merged = []
+        for generated_uid in generated:
+            for item in (address_sets or {}).get(generated_uid) or []:
+                if item not in merged:
+                    merged.append(item)
+        if generated:
+            addresses = merged
+    if addresses is None:
+        return ""
+    if not addresses:
+        return "address-set:%s (empty)" % uid
+    return ", ".join(str(item) for item in addresses)
+
+
+def _match_token_text(token, port_set_names, address_sets, port_set_address_map):
+    text = str(token or "").strip().strip('"')
+    if not text:
+        return ""
+    if text.startswith("{") and text.endswith("}"):
+        return ", ".join(
+            _match_token_text(
+                item, port_set_names, address_sets, port_set_address_map)
+            for item in text[1:-1].split(",") if item.strip())
+    low = text.lower()
+    is_port_set = low.startswith("@port_group_") or low.startswith("port_group_")
+    is_address_set = (
+        low.startswith("$address_set_") or low.startswith("@address_set_")
+        or low.startswith("address_set_"))
+    if is_port_set or is_address_set:
+        uid = pg_uuid(text)
+        if is_port_set:
+            name = ((port_set_names or {}).get(uid) or {}).get("name") or ""
+            return "port-set:%s" % (name or uid)
+        resolved = _address_token_text(
+            uid, address_sets, port_set_address_map)
+        if resolved:
+            return resolved
+        if uid in (port_set_names or {}):
+            name = (port_set_names[uid] or {}).get("name") or uid
+            return "port-set:%s (address-set not found)" % name
+        return "address-set:%s (not found)" % uid
+    return text
+
+
+def match_side_text(match, side, port_set_names, address_sets,
+                    port_set_address_map=None):
+    """Source/destination IP expressions in one ACL match.
+
+    A match can AND several constraints, e.g. an IP source must be in two
+    address sets. Keep that relation rather than silently reducing it to a
+    comma-separated list. An unconstrained side is any.
+    """
+    parts = []
+    previous_end = None
+    for found in MATCH_SIDE_RE.finditer(match or ""):
+        if found.group(1).lower() != side:
+            continue
+        value = _match_token_text(
+            found.group(2), port_set_names, address_sets,
+            port_set_address_map)
+        if not value:
+            continue
+        if parts:
+            between = (match or "")[previous_end:found.start()]
+            joiner = " OR " if "||" in between else " AND "
+            parts.append(joiner)
+        parts.append(value)
+        previous_end = found.end()
+    return "".join(parts) if parts else "any"
+
+
+def match_family_text(match):
+    return _match_family(match) or "any"
+
+
+def match_protocols(match):
+    low = (match or "").lower()
+    found = []
+    if re.search(r"\bicmp6\b", low):
+        found.append("icmp6")
+    elif re.search(r"\bicmp\b", low):
+        found.append("icmp")
+    for proto in ("tcp", "udp", "sctp"):
+        if re.search(r"\b%s(?:\.|\b)" % proto, low):
+            found.append(proto)
+    for token in IP_PROTO_RE.findall(match or ""):
+        for item in _match_list(token):
+            found.append(IP_PROTOCOLS.get(item, "ip.proto %s" % item))
+    if not found:
+        if re.search(r"\barp\b", low):
+            found.append("arp")
+        elif re.search(r"\b(?:nd|ipv6_nd)\b", low):
+            found.append("nd")
+    return _unique(found)
+
+
+def _port_expr_text(match, proto):
+    found = []
+    for proto_name, side, op, token in PORT_MATCH_RE.findall(match or ""):
+        if proto_name.lower() != proto:
+            continue
+        values = _match_list(token)
+        if not values:
+            continue
+        value = ",".join(values)
+        if op == "==":
+            found.append("%s %s" % (side, value))
+        else:
+            found.append("%s %s %s" % (side, op, value))
+    return ", ".join(_unique(found))
+
+
+def match_ports(match, protocols):
+    """Transport ports or ICMP type/code, e.g. dst 8000, type 8."""
+    low = (match or "").lower()
+    found = []
+    if "tcp" in protocols:
+        found.append(_port_expr_text(match, "tcp") or "any")
+    if "udp" in protocols:
+        found.append(_port_expr_text(match, "udp") or "any")
+    if "sctp" in protocols:
+        found.append(_port_expr_text(match, "sctp") or "any")
+    for icmp_name, field, op, token in ICMP_FIELD_RE.findall(match or ""):
+        if icmp_name.lower() == "icmp6" and "icmp6" not in protocols:
+            continue
+        if icmp_name.lower() == "icmp" and "icmp" not in protocols:
+            continue
+        values = _match_list(token)
+        if not values:
+            continue
+        value = ",".join(values)
+        found.append("%s%s%s" % (
+            field, " " if op == "==" else " %s " % op, value))
+    if found:
+        return ", ".join(_unique(found))
+    if any(proto in protocols for proto in ("tcp", "udp", "sctp")):
+        return "any"
+    return ""
+
+
+def acl_table_row(rec, port_set_names, address_sets,
+                  port_set_address_map=None):
+    match = rec.get("match") or ""
+    protocols = match_protocols(match)
+    owner = acl_owner(rec)
+    return {
+        "priority": str(rec.get("priority") or ""),
+        "family": match_family_text(match),
+        "direction": rec.get("direction") or "",
+        "port_set": (
+            ((port_set_names or {}).get(owner) or {}).get("name")
+            or owner or "-"),
+        "action": rec.get("action") or "",
+        "effect": _stage_effect(rec),
+        "protocol": "/".join(protocols) if protocols else "any",
+        "ports": match_ports(match, protocols),
+        "source": match_side_text(
+            match, "src", port_set_names, address_sets,
+            port_set_address_map),
+        "destination": match_side_text(
+            match, "dst", port_set_names, address_sets,
+            port_set_address_map),
+        "acl": rec.get("acl") or "",
+        "label": str(rec.get("label") or 0),
+    }
+
+
+def _wrapped_cell(text, width):
+    lines = []
+    for part in str(text or "").splitlines() or [""]:
+        # Addresses are never abbreviated. Do not split a full IPv6 address
+        # just to keep a column narrow; wrap at the separators instead.
+        lines.extend(textwrap.wrap(
+            part, width=width, break_long_words=False,
+            break_on_hyphens=False) or [""])
+    return lines or [""]
+
+
+def write_table(handle, rows, columns):
+    """Small stdlib-only fixed-width table with wrapped cells.
+
+    columns is (heading, row-key, maximum-width). Long addresses are wrapped
+    across lines, never shortened: an IPv4 or IPv6 address stays complete.
+    """
+    if not rows:
+        return
+    widths = []
+    for header, key, cap in columns:
+        content = max(
+            [len(str(header))]
+            + [len(line) for row in rows
+               for line in str(row.get(key, "")).splitlines() or [""]])
+        widths.append(max(len(str(header)), min(cap, content)))
+    handle.write(" | ".join(
+        str(header).ljust(width)
+        for (header, _key, _cap), width in zip(columns, widths)).rstrip()
+        + "\n")
+    handle.write("-+-".join("-" * width for width in widths).rstrip() + "\n")
+    keys = [key for _header, key, _cap in columns]
+    for row in rows:
+        cells = [
+            _wrapped_cell(row.get(key, ""), width)
+            for key, width in zip(keys, widths)]
+        for line_no in range(max(len(cell) for cell in cells)):
+            handle.write(" | ".join(
+                (cell[line_no] if line_no < len(cell) else "").ljust(width)
+                for cell, width in zip(cells, widths)).rstrip() + "\n")
+
+
+def write_acl_tables(handle, groups, port_set_names, address_sets,
+                     port_set_address_map=None):
+    """Human-readable ACL table(s) printed after the raw output."""
+    columns = [
+        ("Priority", "priority", 8),
+        ("Family", "family", 6),
+        ("Direction", "direction", 11),
+        ("Port set", "port_set", 24),
+        ("Action", "action", 14),
+        ("Effect", "effect", 7),
+        ("Protocol", "protocol", 10),
+        ("Ports", "ports", 18),
+        ("Source", "source", 44),
+        ("Destination", "destination", 44),
+        ("ACL", "acl", 36),
+        ("Label", "label", 7),
+    ]
+    for label, rows in groups:
+        handle.write("\n%s table=%s\n" % (label, len(rows)))
+        table_rows = [
+            acl_table_row(rec, port_set_names, address_sets,
+                          port_set_address_map)
+            for rec in rows]
+        if not table_rows:
+            handle.write("(none)\n")
+            continue
+        write_table(handle, table_rows, columns)
+
+
 def _sb_hits(rec, flows):
     hint = acl_hint(rec["acl"])
     stage = SB_STAGE.get(rec.get("direction"), "")
@@ -1549,6 +1850,12 @@ def nic_acl_main(info, args, role, nic):
     _flows, hosts = load_flows_and_hosts(
         info, [], [_mac_of(macs, nic)], min(int(args.timeout), 180))
     write_nic_acls(nb_rows, nic_sets, hosts, macs, nic, sys.stdout)
+    write_acl_tables(sys.stdout, [
+        ("incoming ACL",
+         directional_acls(nb_rows, nic_sets, "to-lport")),
+        ("outgoing ACL",
+         directional_acls(nb_rows, nic_sets, "from-lport")),
+    ], atlas_map, address_sets)
     sys.stdout.flush()
     return 0
 
@@ -1656,6 +1963,13 @@ def traffic_main(info, args):
             args.src, args.dst, proto, args.port, outgoing, incoming, verdict,
             flows, hosts, sys.stdout, src_remote=src_remote,
             dst_remote=dst_remote, macs=macs, family=family)
+    if getattr(args, "all_acls", False):
+        write_acl_tables(sys.stdout, [
+            ("source outgoing ACL",
+             directional_acls(nb_rows, src_sets, "from-lport")),
+            ("destination incoming ACL",
+             directional_acls(nb_rows, dst_sets, "to-lport")),
+        ], atlas_map, address_sets, address_map)
     sys.stdout.flush()
     return 0
 
@@ -1795,11 +2109,19 @@ def self_test():
         "address_set_936e82d5_25dc_5efa_8fa1_dbe292f3ca93,192.168.2.34/32\n"
         "address_set_2aa2b511_a429_53ab_9ec5_657e02623f18,"
         "192.168.2.34/32 192.168.2.7/32\n"
+        "address_set_dddddddd_4444_4444_8444_dddddddddddd,"
+        "2001:db8::34/128 2001:db8::7/128\n"
+        "address_set_eeeeeeee_5555_4555_8555_eeeeeeeeeeee\n"
         "port_group_54ac7ad0_1d90_561f_a5e6_8f324c78bed0_mac,"
         "50:6b:8d:02:23:57\n")
     parsed = parse_address_sets(as_text)
     if parsed.get(src_as) != ["192.168.2.34/32"]:
         raise SystemExit("address set parse: %s" % parsed)
+    if parsed.get("dddddddd-4444-4444-8444-dddddddddddd") != [
+            "2001:db8::34/128", "2001:db8::7/128"]:
+        raise SystemExit("ipv6 address set parse: %s" % parsed)
+    if parsed.get("eeeeeeee-5555-4555-8555-eeeeeeeeeeee") != []:
+        raise SystemExit("empty address set parse: %s" % parsed)
     if "54ac7ad0-1d90-561f-a5e6-8f324c78bed0" in parsed:
         raise SystemExit("port group mac set parsed as address set")
     if not address_set_has_ip(["192.168.2.0/24"], "192.168.2.34"):
@@ -1863,6 +2185,109 @@ def self_test():
         raise SystemExit("remote endpoint state")
     if endpoint_state({}, [], [src_as]) != "local":
         raise SystemExit("address-group endpoint state")
+
+    port_set_names = {
+        src_set: {"name": "test_app_policy"},
+        dst_set: {"name": "test_db_policy"},
+    }
+    src6_as = "aaaaaaaa-6666-4666-8666-aaaaaaaaaaaa"
+    dst6_as = "bbbbbbbb-6666-4666-8666-bbbbbbbbbbbb"
+    table_address_sets = {
+        src_as: ["192.168.2.34/32"],
+        dst_as: ["192.168.2.88/32"],
+        src6_as: ["2001:db8:2::34/128"],
+        dst6_as: ["2001:db8:2::88/128"],
+    }
+    ipv6_acl = {
+        "acl": "66666666-6666-4666-8666-666666666666",
+        "priority": "1060", "direction": "to-lport",
+        "action": "allow-related", "label": 42,
+        "match": (
+            "ip6 && (ip6.src == $address_set_%s) && ip.proto == 17 && "
+            "udp.dst == {500, 4500} && outport == @port_group_%s && "
+            "ip6.dst == $address_set_%s"
+            % (src6_as.replace("-", "_"), dst_set.replace("-", "_"),
+               dst6_as.replace("-", "_"))),
+    }
+    ipv6_row = acl_table_row(
+        ipv6_acl, port_set_names, table_address_sets)
+    if ipv6_row["priority"] != "1060":
+        raise SystemExit("table priority missing: %s" % ipv6_row)
+    if ipv6_row["port_set"] != "test_db_policy":
+        raise SystemExit("table port-set name missing: %s" % ipv6_row)
+    if ipv6_row["source"] != "2001:db8:2::34/128":
+        raise SystemExit("table shortened IPv6 source: %s" % ipv6_row)
+    if ipv6_row["destination"] != "2001:db8:2::88/128":
+        raise SystemExit("table shortened IPv6 destination: %s" % ipv6_row)
+    if ipv6_row["protocol"] != "udp":
+        raise SystemExit("table IPv6 protocol: %s" % ipv6_row)
+    if "dst 500,4500" not in ipv6_row["ports"]:
+        raise SystemExit("table IPv6 ports: %s" % ipv6_row)
+    icmp6_acl = {
+        "acl": "77777777-7777-4777-8777-777777777777",
+        "priority": "1065", "direction": "to-lport", "action": "drop",
+        "label": 0,
+        "match": (
+            "ip6 && ip.proto == 58 && icmp6.type == 128 && "
+            "outport == @port_group_%s" % dst_set.replace("-", "_")),
+    }
+    icmp6_row = acl_table_row(
+        icmp6_acl, port_set_names, table_address_sets)
+    if icmp6_row["protocol"] != "icmp6" or "type 128" not in icmp6_row["ports"]:
+        raise SystemExit("table ICMPv6 parse: %s" % icmp6_row)
+    icmp4_acl = {
+        "acl": "88888888-8888-4888-8888-888888888888",
+        "priority": "1065", "direction": "from-lport", "action": "drop",
+        "label": 0,
+        "match": (
+            "inport == @port_group_%s && ip4 && icmp && icmp.type == 8"
+            % src_set.replace("-", "_")),
+    }
+    icmp4_row = acl_table_row(
+        icmp4_acl, port_set_names, table_address_sets)
+    if icmp4_row["protocol"] != "icmp" or "type 8" not in icmp4_row["ports"]:
+        raise SystemExit("table ICMPv4 parse: %s" % icmp4_row)
+    generated_map = {
+        src_set: {"ipv4": ZERO, "ipv6": src6_as},
+    }
+    generated_acl = {
+        "acl": "99999999-9999-4999-8999-999999999999",
+        "priority": "1070", "direction": "from-lport",
+        "action": "allow-related", "label": 1,
+        "match": (
+            "inport == @port_group_%s && ip6 && ip6.src == "
+            "$address_set_%s" % (
+                src_set.replace("-", "_"), src_set.replace("-", "_"))),
+    }
+    generated_row = acl_table_row(
+        generated_acl, port_set_names, table_address_sets, generated_map)
+    if generated_row["source"] != "2001:db8:2::34/128":
+        raise SystemExit("generated IPv6 address-set fallback: %s" % generated_row)
+    both_acl = {
+        "acl": "abababab-abab-4bab-8bab-abababababab",
+        "priority": "1075", "direction": "to-lport", "action": "drop",
+        "label": 2,
+        "match": (
+            "ip4 && (ip4.src == $address_set_%s) && "
+            "ip4.src == $address_set_%s && outport == @port_group_%s"
+            % (src_as.replace("-", "_"), dst_as.replace("-", "_"),
+               dst_set.replace("-", "_"))),
+    }
+    both_row = acl_table_row(
+        both_acl, port_set_names, table_address_sets)
+    if " AND " not in both_row["source"]:
+        raise SystemExit("table lost AND source semantics: %s" % both_row)
+    if "192.168.2.34/32" not in both_row["source"]:
+        raise SystemExit("table shortened IPv4 source: %s" % both_row)
+    table_buf = io.StringIO()
+    write_acl_tables(
+        table_buf, [("IPv6 ACL", [ipv6_acl, icmp6_acl])],
+        port_set_names, table_address_sets)
+    table_text = table_buf.getvalue()
+    if "Priority" not in table_text or "test_db_policy" not in table_text:
+        raise SystemExit("table header or port-set name missing")
+    if "2001:db8:2::34/128" not in table_text:
+        raise SystemExit("table output shortened IPv6 address")
     for bad_src, bad_dst in (
             ("invalid", "local"), ("local", "invalid"), ("remote", "remote")):
         try:
@@ -1895,11 +2320,11 @@ def parse_args(argv):
         "--proto", default="", help="tcp, udp, or icmp for verdict mode")
     parser.add_argument(
         "--all-acls", dest="all_acls", action="store_true", default=True,
-        help="list every source from-lport ACL and destination to-lport ACL "
-             "(default)")
+        help="list every source from-lport ACL and destination to-lport ACL, "
+             "then print the readable ACL table (default)")
     parser.add_argument(
         "--no-all-acls", dest="all_acls", action="store_false",
-        help="omit the full source/destination ACL lists")
+        help="omit the full source/destination ACL lists and the table")
     return parser.parse_args(argv)
 
 
