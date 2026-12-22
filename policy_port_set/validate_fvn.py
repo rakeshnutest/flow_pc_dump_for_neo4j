@@ -3496,7 +3496,45 @@ def write_error_file(path, failed, summary, dropped):
             _table(out, ["session", "uuid", "vpc", "prefix", "reason", "verify"], dropped)
 
 
-def run_checks(data, handle, error_path=None):
+_COMMENT_RE = re.compile(r"^(\w+) comment: (.*)$", re.M)
+
+
+def _section_comments(text):
+    comments = {}
+    for label, line in _COMMENT_RE.findall(text or ""):
+        comments.setdefault(label, []).append(line)
+    return comments
+
+
+def json_report(summary, failed, dropped, text="", error_path=None):
+    """The run as one JSON-ready dict: overall result, every summary row with
+    its result line, every miss with its verify command, Atlas dropped
+    prefixes, and the checker comments printed under each section."""
+    import time
+    bad = [row["section"] for row in summary if row.get("result") == "FAIL"]
+    sections = []
+    for row in summary:
+        item = dict(row)
+        item["comment"] = _result_comment(row).split(" result: ", 1)[1].rstrip("\n")
+        sections.append(item)
+    return {
+        "result": "FAIL" if bad or failed else "PASS",
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "host": os.uname()[1],
+        "sections_total": len(summary),
+        "sections_passed": len(summary) - len(bad),
+        "sections_failed": bad,
+        "missing": len(failed),
+        "sections": sections,
+        "misses": [dict(row, verify=row.get("verify") or _verify_cmd(row)) for row in failed],
+        "atlas_dropped": dropped,
+        "comments": _section_comments(text),
+        "debug_aliases": DEBUG_ALIASES,
+        "error_file": error_path or "",
+    }
+
+
+def run_checks(data, handle, error_path=None, report=None):
     tee = _SectionTee(handle)
     handle = tee
     summary = []
@@ -3719,6 +3757,8 @@ def run_checks(data, handle, error_path=None):
             handle.write("FVN error file: %s misses=%s\n" % (error_path, len(failed)))
         except (IOError, OSError) as err:
             handle.write("FVN error file: %s not written: %s\n" % (error_path, err))
+    if report is not None:
+        report.update(json_report(summary, failed, bgp_dropped, error_path=error_path))
     return total
 
 
@@ -3831,9 +3871,15 @@ def self_test():
     }
     isolated["switches"] = set()
     buf = io.StringIO()
-    if run_checks(isolated, buf) < 2:
+    report = {}
+    if run_checks(isolated, buf, report=report) < 2:
         raise SystemExit("a failed fetch should count for that check only:\n%s" % buf.getvalue())
     isolated_text = buf.getvalue()
+    report = json.loads(json.dumps(report))
+    if (report.get("result") != "FAIL" or "subnet" not in report["sections_failed"]
+            or not report["misses"] or not all(m.get("verify") for m in report["misses"])
+            or report["missing"] != len(report["misses"])):
+        raise SystemExit("json report is missing errors: %s" % report)
     if iso_subnet in isolated_text:
         raise SystemExit("switch fetch failure became a per-subnet miss:\n%s" % isolated_text)
     if "Logical_Switch failed" not in isolated_text or "AHV Gateway cert missing" not in isolated_text:
@@ -4359,6 +4405,10 @@ def main(argv):
     parser.add_argument(
         "--error-file", default="/tmp/fvn_error",
         help="write every miss, with a verify command, to this file")
+    parser.add_argument(
+        "--json", action="store_true",
+        help="print one JSON document with the result, sections, every miss "
+             "and Atlas dropped prefixes instead of the text report")
     args = parser.parse_args(argv)
     if args.self_test:
         self_test()
@@ -4371,15 +4421,28 @@ def main(argv):
         data = collect(args.timeout)
     except (Exception, SystemExit) as err:
         detail = str(err).split("\n", 1)[0][:240]
-        sys.stdout.write("FVN collect: missing=1 error=%s\n" % detail)
+        failed = [_miss("collect", "", "", "error", "", detail)]
+        if args.json:
+            json.dump(json_report([], failed, [], error_path=args.error_file),
+                      sys.stdout, indent=2, sort_keys=True)
+            sys.stdout.write("\n")
+        else:
+            sys.stdout.write("FVN collect: missing=1 error=%s\n" % detail)
         try:
-            write_error_file(
-                args.error_file, [_miss("collect", "", "", "error", "", detail)], [], [])
+            write_error_file(args.error_file, failed, [], [])
         except (IOError, OSError):
             pass
         return 1
-    missing = run_checks(data, sys.stdout, error_path=args.error_file)
-    sys.stdout.flush()
+    if not args.json:
+        missing = run_checks(data, sys.stdout, error_path=args.error_file)
+        sys.stdout.flush()
+        return 1 if missing else 0
+    text = io.StringIO()
+    report = {}
+    missing = run_checks(data, text, error_path=args.error_file, report=report)
+    report["comments"] = _section_comments(text.getvalue())
+    json.dump(report, sys.stdout, indent=2, sort_keys=True)
+    sys.stdout.write("\n")
     return 1 if missing else 0
 
 
