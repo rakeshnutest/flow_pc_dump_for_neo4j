@@ -3366,7 +3366,8 @@ _REASON_SUBS = (
     (re.compile(r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", re.I), "<mac>"),
     (re.compile(r"\b(router|network|gw-scale-out-router)_<uuid>\S*"), r"\1_<uuid>"),
 )
-SUMMARY_COLUMNS = ("section", "idf", "vyos", "atlas", "dropped", "nb", "sb", "missing", "reason")
+SUMMARY_COLUMNS = (
+    "section", "idf", "vyos", "atlas", "dropped", "nb", "sb", "missing", "result", "reason")
 
 
 def _reason_key(detail):
@@ -3430,7 +3431,25 @@ def _summary_row(label, fields, misses):
         "section": label, "idf": idf, "vyos": fields.get("vyos", "-"),
         "atlas": atlas_count,
         "dropped": dropped if dropped != "" else "-", "nb": nb,
-        "sb": sb, "missing": missing, "reason": reason}
+        "sb": sb, "missing": missing,
+        "result": "PASS" if str(missing) in ("0", "") else "FAIL",
+        "reason": reason}
+
+
+def _result_comment(row):
+    """One line saying why a summary row passed or failed."""
+    counts = "idf=%s vyos=%s atlas=%s dropped=%s nb=%s sb=%s" % (
+        row["idf"], row["vyos"], row["atlas"], row["dropped"], row["nb"], row["sb"])
+    if row["result"] == "PASS":
+        text = "PASS: every object found where expected (%s)" % counts
+        if row["dropped"] not in ("-", "0"):
+            text += "; dropped are by design, not misses"
+    else:
+        text = "FAIL: missing=%s (%s)" % (row["missing"], counts)
+        if row["reason"]:
+            text += "; reason: %s" % row["reason"]
+        text += "; see misses and the error file"
+    return "%s result: %s\n" % (row["section"], text)
 
 
 def write_summary(handle, sections):
@@ -3455,9 +3474,11 @@ def write_error_file(path, failed, summary, dropped):
     with open(path, "w") as out:
         out.write("FVN errors %s host=%s\n" % (
             time.strftime("%Y-%m-%d %H:%M:%S"), os.uname()[1]))
+        bad = [row for row in summary if row.get("result") == "FAIL"]
+        out.write("FVN result: %s sections=%s passed=%s failed=%s\n" % (
+            "FAIL" if bad else "PASS", len(summary), len(summary) - len(bad), len(bad)))
         out.write("FVN failed: count=%s\n" % len(failed))
         out.write("debug aliases (paste on the PC first): %s\n" % DEBUG_ALIASES)
-        bad = [row for row in summary if str(row.get("missing", "0")) not in ("0", "")]
         out.write("\nfailed sections:\n")
         if bad:
             _table(out, SUMMARY_COLUMNS, bad)
@@ -3619,6 +3640,7 @@ def run_checks(data, handle, error_path=None):
 
     def section(label, fn):
         start = len(failed)
+        first = len(summary)
         count = _safe(handle, label, fn, failed)
         mine = failed[start:]
         summary.append(_summary_row(
@@ -3628,6 +3650,8 @@ def run_checks(data, handle, error_path=None):
             if key.startswith(label + "_"):
                 summary.append(_summary_row(
                     key, fields, [m for m in mine if m.get("sub") == key]))
+        for row in summary[first:]:
+            handle.write(_result_comment(row))
         return count
 
     total += section("subnet", subnet)
@@ -3685,6 +3709,10 @@ def run_checks(data, handle, error_path=None):
         handle.write("debug aliases (paste on the PC first): %s\n" % DEBUG_ALIASES)
     _write_misses(handle, failed)
     write_summary(handle, summary)
+    bad = [row["section"] for row in summary if row["result"] == "FAIL"]
+    handle.write("FVN result: %s sections=%s passed=%s failed=%s%s\n" % (
+        "FAIL" if bad else "PASS", len(summary), len(summary) - len(bad), len(bad),
+        " (%s)" % ", ".join(bad) if bad else ""))
     if error_path:
         try:
             write_error_file(error_path, failed, summary, bgp_dropped)
@@ -3794,6 +3822,8 @@ def self_test():
     for token in ("vpc-1", "192.0.2.1/32", "169.254.3.2", learned, "router_" + vpc):
         if token not in clean:
             raise SystemExit("learned route detail missing %s:\n%s" % (token, clean))
+    if "FVN result: PASS" not in clean or "subnet result: PASS" not in clean:
+        raise SystemExit("clean sample has no PASS result:\n%s" % clean)
     isolated, iso_subnet, _vpc, _node, _learned, _chassis = _sample()
     isolated["errors"] = {
         "nb_switch": "ovn-nbctl Logical_Switch failed",
@@ -3808,6 +3838,10 @@ def self_test():
         raise SystemExit("switch fetch failure became a per-subnet miss:\n%s" % isolated_text)
     if "Logical_Switch failed" not in isolated_text or "AHV Gateway cert missing" not in isolated_text:
         raise SystemExit("failed checks were not reported:\n%s" % isolated_text)
+    if ("subnet result: FAIL" not in isolated_text
+            or "router result: PASS" not in isolated_text
+            or not re.search(r"FVN result: FAIL .*\(.*subnet", isolated_text)):
+        raise SystemExit("fail result not reported per section:\n%s" % isolated_text)
     if "FVN router: idf=1 atlas=1 missing=0" not in isolated_text:
         raise SystemExit("router check was affected by the switch failure:\n%s" % isolated_text)
     if "192.0.2.1/32" not in isolated_text:
