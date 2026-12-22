@@ -330,4 +330,4 @@ Those three observations close the open joins. They do not change the IDF column
 
 SMSP. Listener port inside `__zprotobuf__`. BGP password and route-map communities. Equating IDF `next_hop` with the OVN nexthop. Treating `origin=loadbalancer` learned routes as local sessions. Redirect chassis selection, which stays the existing rc check.
 
-The gateway VM is not logged in to. It may be powered off. Routes, L2 stretch, and VTEP state are read from IDF, Atlas, and OVN on Prism Central. A powered-off gateway is not a miss.
+Every local gateway VM is logged into as `vyos`. Password login is tried first, then the PC client key. A remote gateway with no `public_ip` and no vNIC address is not a VM. A powered-off VM is a login miss. Routes and interfaces on the VM are compared with the VPC router in Northbound and the VPC datapath in Southbound.

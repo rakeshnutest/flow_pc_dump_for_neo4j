@@ -119,13 +119,17 @@ A prefix is required only when `is_active` is not false. An inactive prefix is s
 
 IDF entity type `layer2_stretch`. If that type is absent, the script reads `atlas_layer2_stretch`. Atlas command is `layer2_stretch.list`.
 
-When the table has rows, the stretch uuid must appear in Northbound `Logical_Switch_Port` `name` or `external_ids`, and in Southbound `Port_Binding` `logical_port` or `external_ids` (the datapath text is included as well). Zero rows is a pass. This PC had no stretches, so the live run did not exercise a populated L2 table.
+When the table has rows, the local subnet must be a Logical_Switch, that switch must have a localnet or l2gateway port (or the VNI on one of its ports), and Southbound must have the switch datapath and the port binding. The local VTEP VM is logged into. `ip link` must show `vxlan id <vni>` and each `vtep_status.vtep_ip`. Zero rows is a pass.
 
 ## BGP
 
-The script today reads IDF `bgp_session` (this type exists on this PC; `atlas_bgp_session` does not) and Atlas `bgp_session.list`. With rows, it only checks that the session uuid appears somewhere in Northbound router text and Southbound datapath text. That join is not how BGP is stored. OVN has no BGP table. On this PC the session list is empty, and none of the 300 routers or 4,634 static routes contain `bgp`.
+The script reads IDF `bgp_session` and Atlas `bgp_session.list`. OVN has no BGP table. A received prefix must be a static route on the VPC router or a Southbound `Learned_Route`. Several nexthops for one prefix are ECMP. The active speaker must be one of `service_node.node_candidate_list`. A second hot-standby node is not required, and more than one BGP gateway or session on a VPC is not a miss.
 
-The verification spec is `BGP_LB_DESIGN.md`. Session state and the advertised, received, and ignored prefix lists live on the IDF session. The local and remote gateways are `vpn_gateway` rows. A received prefix is a Northbound static route on that gateway's VPC, matched by prefix, not by the session uuid.
+A VPC may attach at most four external networks with NAT off (`external_subnet_list.enable_snat` false, or an external subnet whose `enable_nat` / `is_nat_enabled` is false).
+
+Every local `vpn_gateway` VM is logged into, not only the stretch gateway. VPN is IKEv2/IPSec (`ipsec`, `vti`, or `gre`). VTEP is the L2 gateway (`vxlan`). BGP must be running on the VM. A route on the VM, other than `100.64.0.0/10` and `169.254.0.0/16`, must be on that VPC router or in `Learned_Route`. The VPC must be a Northbound router and a Southbound datapath. A remote gateway with no address is not a VM and is not logged into.
+
+The verification spec is `BGP_LB_DESIGN.md`.
 
 ## Redirect chassis
 
