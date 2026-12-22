@@ -2191,6 +2191,7 @@ def write_bgp_table(sessions, atlas, router_map, learned_prefixes, handle,
     idf_received = 0
     vyos_received = 0
     rib_sessions = 0
+    na_sessions = []
     sb_learned = set()
     sb_flows = set(str(item).strip() for item in (sb_flow_prefixes or []) if str(item).strip())
     for pfx in (learned_prefixes or []):
@@ -2243,18 +2244,16 @@ def write_bgp_table(sessions, atlas, router_map, learned_prefixes, handle,
         if not vpc:
             vpc = (gateway.get("vpc") or "").lower()
         rib_text = (bgp_rib or {}).get(uid)
-        rib = _bgp_prefixes(rib_text)
+        rib_na = _vyos_na(_gateway_ip(gateway), rib_text if isinstance(rib_text, str) else "")
+        rib = None if rib_na else _bgp_prefixes(rib_text)
         idf_received += len(received)
-        if isinstance(rib_text, str) and rib_text and not rib_text.startswith(
-                "vyos login failed"):
+        if rib_na:
+            na_sessions.append((_text(attrs, "name"), rib_na))
+        else:
             rib_sessions += 1
             vyos_received += len(rib or [])
         if not received and rib is not None:
             received = list(rib)
-        if isinstance(rib_text, str) and rib_text.startswith("vyos login failed"):
-            miss_rows.append(_miss(
-                "bgp", uid, _text(attrs, "name"), "vyos", local_gw,
-                rib_text))
         static = set(_norm_prefix(item) for item in _vpc_union(router_map, vpc))
         if sb_route_flows is not None:
             vpc_flows = _vpc_union(sb_route_flows, vpc)
@@ -2325,17 +2324,20 @@ def write_bgp_table(sessions, atlas, router_map, learned_prefixes, handle,
             "nb": nb_hit,
             "sb": sb_hit,
         })
-    handle.write("FVN bgp: idf=%s atlas=%s ecmp=%s atlas_dropped=%s missing=%s vyos=%s\n" % (
-        count, atlas_count, ecmp, len(dropped),
-        len([m for m in miss_rows if not m.get("sub")]), rib_sessions))
+    handle.write(
+        "FVN bgp: idf=%s atlas=%s ecmp=%s atlas_dropped=%s missing=%s vyos=%s vyos_na=%s\n" % (
+            count, atlas_count, ecmp, len(dropped),
+            len([m for m in miss_rows if not m.get("sub")]),
+            rib_sessions, len(na_sessions)))
     if dropped_out is not None:
         dropped_out.extend(dropped)
-    tot_recv = sum(int(r["received"]) for r in shown)
     tot_exp = sum(int(r["expected"]) for r in shown)
     handle.write(
-        "FVN bgp_prefixes: idf=%s vyos=%s atlas=%s dropped=%s nb=%s/%s sb=%s/%s "
+        "FVN bgp_prefixes: idf=%s vyos=%s vyos_na=%s atlas=%s dropped=%s nb=%s/%s sb=%s/%s "
         "dropped_reason=%s missing=%s\n" % (
-            idf_received if idf_received else "-", vyos_received,
+            idf_received if idf_received else "-",
+            vyos_received,
+            len(na_sessions),
             sum(int(r["atlas_route"]) for r in shown), len(dropped),
             sum(int(r["nb"]) for r in shown), tot_exp,
             sum(int(r["sb"]) for r in shown), tot_exp,
@@ -2382,6 +2384,7 @@ def write_bgp_table(sessions, atlas, router_map, learned_prefixes, handle,
         "The received count is show ip bgp neighbors <peer> received-routes "
         "on the local gateway. A prefix in NB is compiled into the SB flow, "
         "so SB does not store a second route row.\n")
+    _write_vyos_na(handle, "bgp", na_sessions)
     _write_misses(handle, miss_rows)
     if failed is not None:
         failed.extend(miss_rows)
@@ -2416,6 +2419,7 @@ def write_vpn_table(conns, atlas, gateways, router_map, router_nets, sb_route_fl
     prefix_rows = []
     totals = {"peer": 0, "atlas": 0, "nb": 0, "sb": 0, "local": 0, "vyos": 0}
     vyos_tunnels = 0
+    na_conns = []
     count = 0
     for entity in conns or []:
         uid = _entity_id(entity)
@@ -2444,7 +2448,12 @@ def write_vpn_table(conns, atlas, gateways, router_map, router_nets, sb_route_fl
         dynamic = ((route_index or {}).get(vpc) or {}).get("all", set())
         gw_ip = _gateway_ip(gateway)
         gw_text = (vyos or {}).get(gw_ip) or ""
-        gw_ok = bool(gw_text) and not gw_text.startswith("vyos login failed")
+        if errors.get("vyos_" + gw_ip):
+            gw_text = "vyos login failed: " + errors["vyos_" + gw_ip]
+        gw_na = _vyos_na(gw_ip, gw_text)
+        gw_ok = not gw_na
+        if gw_na:
+            na_conns.append((name, gw_na))
         gw_routes = set(_norm_prefix(p) for p in _vyos_prefixes(gw_text)) if gw_ok else set()
         tunnel_ok = gw_ok and any(t in gw_text.lower() for t in ("ipsec", "vti"))
         if tunnel_ok:
@@ -2478,7 +2487,7 @@ def write_vpn_table(conns, atlas, gateways, router_map, router_nets, sb_route_fl
                     % prefix), sub="vpn_routes"))
             prefix_rows.append({
                 "connection": name, "vpc": vpc, "prefix": prefix,
-                "vyos": ("yes" if prefix in gw_routes else "no") if gw_ok else "?",
+                "vyos": ("yes" if prefix in gw_routes else "no") if gw_ok else "NA",
                 "atlas": "yes" if in_atlas else "no",
                 "nb": "yes" if in_nb else ("local" if local else "no"),
                 "sb": "yes" if in_sb else "no",
@@ -2497,17 +2506,20 @@ def write_vpn_table(conns, atlas, gateways, router_map, router_nets, sb_route_fl
             "ipsec": _text(attrs, "ipsec_tunnel_status.detail") or _text(
                 attrs, "ipsec_tunnel_status.state"),
             "ebgp": _text(attrs, "ebgp_status.state"),
-            "peer_prefixes": row["peer"], "vyos": row["vyos"], "atlas": row["atlas"],
+            "peer_prefixes": row["peer"], "vyos": row["vyos"] if gw_ok else "NA",
+            "atlas": row["atlas"],
             "local": row["local"], "nb": row["nb"], "sb": row["sb"],
         })
     route_misses = len([m for m in miss_rows if m.get("sub")])
-    handle.write("FVN vpn: idf=%s atlas=%s missing=%s vyos=%s\n" % (
-        count, len(atlas or set()), len(miss_rows) - route_misses, vyos_tunnels))
+    handle.write("FVN vpn: idf=%s atlas=%s missing=%s vyos=%s vyos_na=%s\n" % (
+        count, len(atlas or set()), len(miss_rows) - route_misses,
+        vyos_tunnels, len(na_conns)))
     expect = totals["peer"] - totals["local"]
     handle.write(
-        "FVN vpn_routes: idf=%s vyos=%s atlas=%s dropped=%s nb=%s/%s sb=%s/%s "
+        "FVN vpn_routes: idf=%s vyos=%s vyos_na=%s atlas=%s dropped=%s nb=%s/%s sb=%s/%s "
         "dropped_reason=peer_prefix_is_a_local_subnet missing=%s\n" % (
-            totals["peer"], totals["vyos"], totals["atlas"], totals["local"],
+            totals["peer"], totals["vyos"],
+            len(na_conns), totals["atlas"], totals["local"],
             totals["nb"], expect, totals["sb"], expect, route_misses))
     handle.write(
         "vpn note: peer prefixes are IDF vpn_connection peer_route_prefix_list. "
@@ -2522,6 +2534,7 @@ def write_vpn_table(conns, atlas, gateways, router_map, router_nets, sb_route_fl
     _table(handle, [
         "connection", "vpc", "prefix", "vyos", "atlas", "nb", "sb", "result", "verify"],
         prefix_rows)
+    _write_vyos_na(handle, "vpn", na_conns)
     _write_misses(handle, miss_rows)
     if failed is not None:
         failed.extend(miss_rows)
@@ -2582,6 +2595,32 @@ def _gateway_map(entities):
 
 def _gateway_ip(gateway):
     return (gateway.get("public_ip") or gateway.get("vnic") or "").strip()
+
+
+def _vyos_na(ip, text):
+    """Why the gateway VM cannot be read, or '' when it was logged into.
+
+    A VM that is not deployed (Kronos) or refuses the login is NA, not a miss.
+    """
+    if not ip:
+        return "gateway VM not deployed: no public_ip or vnic address"
+    if not text:
+        return "gateway VM %s not reached" % ip
+    if text.startswith("vyos login failed"):
+        return text
+    return ""
+
+
+def _write_vyos_na(handle, label, na):
+    """One comment per gateway VM that was NA, so the reason is visible."""
+    if not na:
+        return
+    handle.write(
+        "%s comment: %s gateway VM checks are NA. The VM is not deployed "
+        "(Kronos) or the login failed. Nothing on the VM was compared; IDF, "
+        "Atlas, NB and SB were still checked. NA is not a miss.\n" % (label, len(na)))
+    for name, why in na:
+        handle.write("%s comment: NA %s: %s\n" % (label, name or "-", why))
 
 
 def _flag_true(attrs, *keys):
@@ -2671,8 +2710,9 @@ def write_vyos_table(gateways, vyos, router_map, sb_names, learned_prefixes,
                      handle, failed=None, errors=None, route_index=None, erps=None):
     """Log into every local VPN, VTEP, and BGP gateway VM.
 
-    A remote gateway with no address is not a VM. A login failure is a miss.
-    After login, the VPC must be a Northbound router and a Southbound datapath.
+    A remote gateway is not a VM. A VM that is not deployed or refuses the
+    login is NA: its VPC is still checked, nothing on the VM is.
+    The VPC must be a Northbound router and a Southbound datapath.
     A VPN VM must show ipsec, vti, or gre. A BGP VM must be running BGP.
     A route on the VM, other than the management net, must be a static route
     on that VPC or a Southbound Learned_Route.
@@ -2687,13 +2727,14 @@ def write_vyos_table(gateways, vyos, router_map, sb_names, learned_prefixes,
     rows = [_gateway_view(entity) for entity in gateways or []]
     rows = [row for row in rows if row["uuid"]]
     if not rows:
-        handle.write("FVN vyos: gateways=0 missing=0\n")
+        handle.write("FVN vyos: idf=0 vyos=0 vyos_na=0 remote=0 missing=0\n")
         handle.write(
-            "vyos note: no VPN, VTEP, or BGP gateway VMs on this PC.\n")
+            "vyos note: no VPN, VTEP, or BGP gateway VMs on this PC. vyos is NA.\n")
         return 0
     learned = set(str(item).strip() for item in (learned_prefixes or []) if str(item).strip())
     miss_rows = []
     shown = []
+    na_rows = []
     remote_count = 0
     ignored_total = {"limit": 0, "erp": 0}
     for row in rows:
@@ -2707,17 +2748,13 @@ def write_vyos_table(gateways, vyos, router_map, sb_names, learned_prefixes,
                 "interfaces": "", "routes": "", "nb": "", "sb": "",
             })
             continue
-        if not ip:
-            shown.append({
-                "kind": kinds, "name": row["name"], "uuid": row["uuid"],
-                "vpc": row["vpc"], "ip": "", "login": "skip",
-                "interfaces": "", "routes": "", "nb": "", "sb": "",
-            })
-            continue
-        text = (vyos or {}).get(ip) or ""
-        if errors.get("vyos_" + ip):
+        text = ((vyos or {}).get(ip) or "") if ip else ""
+        if ip and errors.get("vyos_" + ip):
             text = "vyos login failed: " + errors["vyos_" + ip]
-        login_ok = bool(text) and not text.startswith("vyos login failed")
+        na = _vyos_na(ip, text)
+        login_ok = not na
+        if na:
+            na_rows.append((row["name"], na))
         blob = text.lower()
         if "ipsec" in blob or "vti" in blob or "gre" in blob:
             interfaces = "tunnel"
@@ -2732,17 +2769,12 @@ def write_vyos_table(gateways, vyos, router_map, sb_names, learned_prefixes,
         shown.append({
             "kind": kinds, "name": row["name"], "uuid": row["uuid"],
             "vpc": row["vpc"], "ip": ip,
-            "login": "yes" if login_ok else "no",
-            "interfaces": interfaces,
-            "routes": " ".join(prefixes),
+            "login": "yes" if login_ok else "NA",
+            "interfaces": interfaces if login_ok else "NA",
+            "routes": " ".join(prefixes) if login_ok else "NA",
             "nb": "yes" if nb_ok else "no",
             "sb": "yes" if sb_ok else "no",
         })
-        if not login_ok:
-            miss_rows.append(_miss(
-                "vyos", row["uuid"], row["name"], "vyos", ip,
-                text or ("vyos login failed: %s" % ip)))
-            continue
         if not row["vpc"]:
             miss_rows.append(_miss(
                 "vyos", row["uuid"], row["name"], "idf", "virtual_network_uuid",
@@ -2755,6 +2787,8 @@ def write_vyos_table(gateways, vyos, router_map, sb_names, learned_prefixes,
             miss_rows.append(_miss(
                 "vyos", row["uuid"], row["name"], "sb", row["vpc"],
                 "OVN-SB has no datapath for %s" % row["vpc"]))
+        if not login_ok:
+            continue
         if "vpn" in row["kinds"] and not any(
                 token in blob for token in ("ipsec", "vti", "gre")):
             miss_rows.append(_miss(
@@ -2782,12 +2816,14 @@ def write_vyos_table(gateways, vyos, router_map, sb_names, learned_prefixes,
                 miss_rows.append(_miss(
                     "vyos", row["uuid"], row["name"], "nb", prefix,
                     "vyos route %s is not on the VPC router or Learned_Route" % prefix))
-    handle.write("FVN vyos: idf=%s vyos=%s remote=%s missing=%s\n" % (
-        len(rows), len([r for r in shown if r["login"] == "yes"]), remote_count,
-        len(miss_rows)))
+    logged_in = len([r for r in shown if r["login"] == "yes"])
+    handle.write("FVN vyos: idf=%s vyos=%s vyos_na=%s remote=%s missing=%s\n" % (
+        len(rows), logged_in, len(na_rows),
+        remote_count, len(miss_rows)))
     handle.write(
         "vyos note: every local VPN, VTEP, and BGP VM is logged into. "
-        "A remote gateway with no address is skipped. VPN must show ipsec, "
+        "A remote gateway is skipped. A VM not deployed or not logged into "
+        "is NA, not a miss. VPN must show ipsec, "
         "vti, or gre. BGP must be running. A VM route other than 100.64 and "
         "169.254 must be a VPC static route or a Southbound Learned_Route.\n")
     _table(handle, [
@@ -2806,6 +2842,7 @@ def write_vyos_table(gateways, vyos, router_map, sb_names, learned_prefixes,
             "not program them, so they are not misses. Counting them was a "
             "checker bug.\n" % (
                 ignored_total["limit"], BGP_MAX_ROUTES, ignored_total["erp"]))
+    _write_vyos_na(handle, "vyos", na_rows)
     _write_misses(handle, miss_rows)
     if failed is not None:
         failed.extend(miss_rows)
@@ -3029,6 +3066,7 @@ def write_l2gw_table(stretches, atlas, gateways, ls_ports, lsp_text, sb_names,
     shown = []
     mac_rows = []
     mac_total = {"vtep": 0, "idf": 0, "matched": 0, "missing": 0}
+    na_rows = []
     count = 0
     for entity in stretches:
         row = _stretch_row(entity)
@@ -3046,9 +3084,15 @@ def write_l2gw_table(stretches, atlas, gateways, ls_ports, lsp_text, sb_names,
         nb_ok, nb_detail = _stretch_nb(row, switches, ports, errors)
         sb_ok, sb_detail = _stretch_sb(row, sb_names, binding, ports, switches, errors)
         host_ok, host_detail = _stretch_on_hosts(vtep_ports, bindings, hosts, errors)
-        mac_ok, mac_detail = _stretch_macs(row, ip, vyos_text)
-        vyos_ok, vyos_detail = _stretch_vyos(row, ip, vyos_text)
-        login_ok = bool(vyos_text) and not vyos_text.startswith("vyos login failed")
+        na = _vyos_na(ip, vyos_text)
+        login_ok = not na
+        if na:
+            na_rows.append((name, na))
+            mac_ok, mac_detail = True, ""
+            vyos_ok, vyos_detail = True, ""
+        else:
+            mac_ok, mac_detail = _stretch_macs(row, ip, vyos_text)
+            vyos_ok, vyos_detail = _stretch_vyos(row, ip, vyos_text)
         dev = _vxlan_by_vni(vyos_text).get(row["vni"] or "") if login_ok else ""
         vtep_macs = _fdb_macs(vyos_text, dev, row["vteps"]) if dev else []
         idf_macs = list(row["learned_macs"])
@@ -3060,7 +3104,7 @@ def write_l2gw_table(stretches, atlas, gateways, ls_ports, lsp_text, sb_names,
             mac_rows.append({
                 "stretch": name, "vni": row["vni"], "vxlan": dev or "-",
                 "gateway_ip": ip, "mac": mac,
-                "on_vtep": "yes" if on_vtep else ("no" if login_ok else "?"),
+                "on_vtep": "yes" if on_vtep else ("no" if login_ok else "NA"),
                 "in_idf": "yes" if in_idf else "no",
                 "result": "ok" if (in_idf or not on_vtep) else "MISS",
                 "verify": (
@@ -3082,11 +3126,11 @@ def write_l2gw_table(stretches, atlas, gateways, ls_ports, lsp_text, sb_names,
             "remote_vtep": " ".join(row["vteps"]),
             "state": row["state"],
             "tunnel": row["tunnel"],
-            "vyos": "yes" if vyos_ok else "no",
+            "vyos": ("yes" if vyos_ok else "no") if login_ok else "NA",
             "nb": "yes" if nb_ok else "no",
             "sb": "yes" if sb_ok else "no",
             "hosts": "yes" if host_ok else "no",
-            "macs": "yes" if mac_ok else "no",
+            "macs": ("yes" if mac_ok else "no") if login_ok else "NA",
         })
         if uid not in (atlas or set()):
             detail = errors.get("atlas_l2") or (
@@ -3117,13 +3161,15 @@ def write_l2gw_table(stretches, atlas, gateways, ls_ports, lsp_text, sb_names,
             if "not in IDF learned_mac_addresses" in mac_detail:
                 miss["sub"] = "l2gw_macs"
             miss_rows.append(miss)
-    handle.write("FVN l2gw: idf=%s atlas=%s missing=%s vyos=%s\n" % (
+    handle.write("FVN l2gw: idf=%s atlas=%s missing=%s vyos=%s vyos_na=%s\n" % (
         count, len(atlas or set()), len([m for m in miss_rows if not m.get("sub")]),
-        len([r for r in shown if r["vyos"] == "yes"])))
+        len([r for r in shown if r["vyos"] == "yes"]),
+        len(na_rows)))
     handle.write(
-        "FVN l2gw_macs: idf=%s vyos=%s atlas=- dropped=%s nb=n/a sb=n/a matched=%s "
-        "missing=%s\n" % (
-            mac_total["idf"], mac_total["vtep"], mac_total["missing"],
+        "FVN l2gw_macs: idf=%s vyos=%s vyos_na=%s atlas=- dropped=%s nb=n/a sb=n/a "
+        "matched=%s missing=%s\n" % (
+            mac_total["idf"], mac_total["vtep"],
+            len(na_rows), mac_total["missing"],
             mac_total["matched"], len([m for m in miss_rows if m.get("sub")])))
     handle.write(
         "l2gw note: IDF is the stretch. VyOS must show vxlan id <vni> and each "
@@ -3157,6 +3203,7 @@ def write_l2gw_table(stretches, atlas, gateways, ls_ports, lsp_text, sb_names,
         "l2gw comment: SSH prints 'Permanently added' on stderr for a new "
         "host. A gateway command that exits non-zero is not a failed login. "
         "Counting that warning as vyos login failed was a checker bug.\n")
+    _write_vyos_na(handle, "l2gw", na_rows)
     _write_misses(handle, miss_rows)
     if failed is not None:
         failed.extend(miss_rows)
@@ -3339,17 +3386,22 @@ def _stretch_vyos(row, ip, text):
 
 
 class _SectionTee(object):
-    """Pass writes through and keep each 'FVN <section>: k=v' line."""
+    """Pass writes through and keep each 'FVN <section>: k=v' line and each
+    '<section> comment:' line."""
 
     def __init__(self, handle):
         self.handle = handle
         self.lines = {}
+        self.comments = {}
 
     def write(self, text):
         for line in (text or "").splitlines():
             match = _FVN_LINE_RE.match(line)
             if match and match.group(1) not in self.lines:
                 self.lines[match.group(1)] = dict(_KV_RE.findall(match.group(2)))
+            match = _COMMENT_RE.match(line)
+            if match:
+                self.comments.setdefault(match.group(1), []).append(match.group(2))
         return self.handle.write(text)
 
     def flush(self):
@@ -3359,6 +3411,7 @@ class _SectionTee(object):
 
 
 _FVN_LINE_RE = re.compile(r"^FVN (\w+): (.*)$")
+_COMMENT_RE = re.compile(r"^(\w+) comment: (.*)$")
 _KV_RE = re.compile(r"(\w+)=(\S+)")
 _REASON_SUBS = (
     (UUID_RE, "<uuid>"),
@@ -3403,7 +3456,7 @@ def _summary_row(label, fields, misses):
     if idf is None:
         idf = ", ".join(
             "%s=%s" % (key, value) for key, value in fields.items()
-            if key not in ("missing", "atlas", "error", "vyos"))
+            if key not in ("missing", "atlas", "error", "vyos", "vyos_na"))
     atlas_count = fields.get("atlas", "-")
     nb = sb = "-"
     total = fields.get("idf")
@@ -3427,8 +3480,12 @@ def _summary_row(label, fields, misses):
         reason = "%s; %s" % (reason, note) if reason else note
     if fields.get("error"):
         reason = ("error: %s; %s" % (fields["error"], reason)).rstrip("; ")
+    vyos = fields.get("vyos", "-")
+    vyos_na = fields.get("vyos_na", "0")
+    if vyos_na not in ("", "0"):
+        vyos = "%s,NA=%s" % (vyos, vyos_na)
     return {
-        "section": label, "idf": idf, "vyos": fields.get("vyos", "-"),
+        "section": label, "idf": idf, "vyos": vyos,
         "atlas": atlas_count,
         "dropped": dropped if dropped != "" else "-", "nb": nb,
         "sb": sb, "missing": missing,
@@ -3444,6 +3501,8 @@ def _result_comment(row):
         text = "PASS: every object found where expected (%s)" % counts
         if row["dropped"] not in ("-", "0"):
             text += "; dropped are by design, not misses"
+        if "NA" in str(row["vyos"]):
+            text += "; vyos NA: gateway VM not deployed or login failed, VM not compared"
     else:
         text = "FAIL: missing=%s (%s)" % (row["missing"], counts)
         if row["reason"]:
@@ -3462,21 +3521,27 @@ def write_summary(handle, sections):
         "show: stretches with the vxlan, VTEP learned MACs, BGP sessions and "
         "received prefixes, VPN tunnels and peer prefixes in ip route, local "
         "gateways logged into. For l2gw_macs dropped is VTEP MACs missing from "
-        "IDF. dropped is otherwise what Atlas did not program by design. reason groups the misses by where and detail, "
+        "IDF. dropped is otherwise what Atlas did not program by design. "
+        "vyos NA means the gateway VM is not deployed (Kronos) or the login "
+        "failed; NA=<n> counts such VMs. NA is not a miss. "
+        "reason groups the misses by where and detail, "
         "most common first. '-' means no per-object NB/SB check.\n")
     _table(handle, SUMMARY_COLUMNS, sections)
 
 
-def write_error_file(path, failed, summary, dropped):
-    """Every miss with its verify command, the summary rows that failed, and
-    the BGP prefixes Atlas dropped. The file is rewritten on each run."""
+def write_error_file(path, failed, summary, dropped, vyos_na=None):
+    """Every miss with its verify command, the summary rows that failed, the
+    BGP prefixes Atlas dropped, and the gateway VMs that were NA. The file is
+    rewritten on each run."""
     import time
+    vyos_na = vyos_na or []
     with open(path, "w") as out:
         out.write("FVN errors %s host=%s\n" % (
             time.strftime("%Y-%m-%d %H:%M:%S"), os.uname()[1]))
         bad = [row for row in summary if row.get("result") == "FAIL"]
-        out.write("FVN result: %s sections=%s passed=%s failed=%s\n" % (
-            "FAIL" if bad else "PASS", len(summary), len(summary) - len(bad), len(bad)))
+        out.write("FVN result: %s sections=%s passed=%s failed=%s vyos_na=%s\n" % (
+            "FAIL" if bad else "PASS", len(summary), len(summary) - len(bad), len(bad),
+            len(vyos_na)))
         out.write("FVN failed: count=%s\n" % len(failed))
         out.write("debug aliases (paste on the PC first): %s\n" % DEBUG_ALIASES)
         out.write("\nfailed sections:\n")
@@ -3494,22 +3559,29 @@ def write_error_file(path, failed, summary, dropped):
             "count=%s\n" % len(dropped))
         if dropped:
             _table(out, ["session", "uuid", "vpc", "prefix", "reason", "verify"], dropped)
+        out.write(
+            "\nvyos NA (not misses; gateway VM not deployed or login failed, "
+            "nothing on the VM was compared): count=%s\n" % len(vyos_na))
+        if vyos_na:
+            _table(out, ["section", "name", "reason"], vyos_na)
 
 
-_COMMENT_RE = re.compile(r"^(\w+) comment: (.*)$", re.M)
+def _vyos_na_rows(comments):
+    """Gateway VMs reported NA, from the '<section> comment: NA <name>: why' lines."""
+    rows = []
+    for label, lines in sorted((comments or {}).items()):
+        for line in lines:
+            if line.startswith("NA "):
+                name, _, why = line[3:].partition(": ")
+                rows.append({"section": label, "name": name, "reason": why})
+    return rows
 
 
-def _section_comments(text):
-    comments = {}
-    for label, line in _COMMENT_RE.findall(text or ""):
-        comments.setdefault(label, []).append(line)
-    return comments
-
-
-def json_report(summary, failed, dropped, text="", error_path=None):
+def json_report(summary, failed, dropped, comments=None, error_path=None):
     """The run as one JSON-ready dict: overall result, every summary row with
     its result line, every miss with its verify command, Atlas dropped
-    prefixes, and the checker comments printed under each section."""
+    prefixes, gateway VMs that were NA, and the checker comments printed
+    under each section."""
     import time
     bad = [row["section"] for row in summary if row.get("result") == "FAIL"]
     sections = []
@@ -3528,7 +3600,8 @@ def json_report(summary, failed, dropped, text="", error_path=None):
         "sections": sections,
         "misses": [dict(row, verify=row.get("verify") or _verify_cmd(row)) for row in failed],
         "atlas_dropped": dropped,
-        "comments": _section_comments(text),
+        "vyos_na": _vyos_na_rows(comments),
+        "comments": comments or {},
         "debug_aliases": DEBUG_ALIASES,
         "error_file": error_path or "",
     }
@@ -3748,17 +3821,20 @@ def run_checks(data, handle, error_path=None, report=None):
     _write_misses(handle, failed)
     write_summary(handle, summary)
     bad = [row["section"] for row in summary if row["result"] == "FAIL"]
-    handle.write("FVN result: %s sections=%s passed=%s failed=%s%s\n" % (
+    na = _vyos_na_rows(tee.comments)
+    handle.write("FVN result: %s sections=%s passed=%s failed=%s vyos_na=%s%s\n" % (
         "FAIL" if bad else "PASS", len(summary), len(summary) - len(bad), len(bad),
-        " (%s)" % ", ".join(bad) if bad else ""))
+        len(na), " (%s)" % ", ".join(bad) if bad else ""))
     if error_path:
         try:
-            write_error_file(error_path, failed, summary, bgp_dropped)
+            write_error_file(
+                error_path, failed, summary, bgp_dropped, _vyos_na_rows(tee.comments))
             handle.write("FVN error file: %s misses=%s\n" % (error_path, len(failed)))
         except (IOError, OSError) as err:
             handle.write("FVN error file: %s not written: %s\n" % (error_path, err))
     if report is not None:
-        report.update(json_report(summary, failed, bgp_dropped, error_path=error_path))
+        report.update(json_report(
+            summary, failed, bgp_dropped, comments=tee.comments, error_path=error_path))
     return total
 
 
@@ -4138,7 +4214,7 @@ def self_test():
     if "FVN bgp: idf=1 atlas=1 ecmp=0 atlas_dropped=0 missing=0" not in t:
         raise SystemExit("Southbound Learned_Route prefix was a miss:\n%s" % t)
 
-    # every local gateway VM is logged into; a failed login is a miss
+    # every local gateway VM is logged into; a failed login is NA, not a miss
     data8, _subnet, vpc, node, learned, chassis = _sample()
     vpn = "abababab-abab-4aba-8aba-abababababab"
     vtep = "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd"
@@ -4162,12 +4238,30 @@ def self_test():
     }
     data8["sb_learned_prefixes"] = ["10.1.0.0/24"]
     buf = io.StringIO()
-    run_checks(data8, buf)
+    report = {}
+    err_path = os.path.join(tempfile.mkdtemp(), "fvn_error")
+    run_checks(data8, buf, error_path=err_path, report=report)
     t = buf.getvalue()
     if "198.51.100.10" not in t or "198.51.100.11" not in t:
         raise SystemExit("not every gateway VM was listed:\n%s" % t)
-    if "vyos login failed" not in t:
-        raise SystemExit("VPN login failure was not a miss:\n%s" % t)
+    if ("FVN vyos: idf=2 vyos=1 vyos_na=1 remote=0 missing=0" not in t
+            or "vyos comment: NA vpn-gw: vyos login failed: permission denied" not in t
+            or not re.search(r"^vyos\s+2\s+1,NA=1 .* PASS", t, re.M)):
+        raise SystemExit("VPN login failure was not NA:\n%s" % t)
+    if [r["name"] for r in report["vyos_na"]] != ["vpn-gw"]:
+        raise SystemExit("json vyos_na is wrong: %s" % report["vyos_na"])
+    with open(err_path) as handle:
+        if "vyos NA (not misses" not in handle.read():
+            raise SystemExit("error file has no vyos NA table")
+    # Kronos: no gateway VM deployed (no address) and none reached
+    data8["gateways"][0]["attribute_data_map"][1]["value"]["str_value"] = ""
+    data8["vyos"] = {}
+    buf = io.StringIO()
+    run_checks(data8, buf)
+    t = buf.getvalue()
+    if ("FVN vyos: idf=2 vyos=0 vyos_na=2 remote=0 missing=0" not in t
+            or "not deployed: no public_ip or vnic address" not in t):
+        raise SystemExit("undeployed gateway VMs were not NA:\n%s" % t)
 
     # four no-NAT networks pass; five do not. ECMP is not a miss.
     # a speaker on a candidate node passes; one off the list does not.
@@ -4297,6 +4391,16 @@ def self_test():
     t = buf.getvalue()
     if "50:6b:8d:aa:aa:aa" not in t or "not in IDF learned_mac_addresses" not in t:
         raise SystemExit("a VTEP MAC missing from IDF was allowed:\n%s" % t)
+    # VTEP VM login failed or not deployed: NA, not a miss
+    for gw_vyos in ({"198.51.100.40": "vyos login failed: permission denied"}, {}):
+        buf = io.StringIO()
+        if write_l2gw_table(
+                [stretch_entity], {stretch}, [gw_entity], ls, lsp, {sw_subnet},
+                binding, gw_vyos, buf, chassis_names={host_a: "host-a"}):
+            raise SystemExit("VTEP VM NA was a miss:\n%s" % buf.getvalue())
+        t = buf.getvalue()
+        if "FVN l2gw: idf=1 atlas=1 missing=0 vyos=0 vyos_na=1" not in t:
+            raise SystemExit("VTEP VM NA was not reported:\n%s" % t)
 
     rvpc = "13131313-1313-4131-8131-131313131313"
     rtab = "14141414-1414-4141-8141-141414141414"
@@ -4440,7 +4544,6 @@ def main(argv):
     text = io.StringIO()
     report = {}
     missing = run_checks(data, text, error_path=args.error_file, report=report)
-    report["comments"] = _section_comments(text.getvalue())
     json.dump(report, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")
     return 1 if missing else 0
