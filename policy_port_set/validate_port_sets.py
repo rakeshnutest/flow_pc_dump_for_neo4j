@@ -95,7 +95,7 @@ COMPONENT_KEYS = (
 RULE_KEYS = (
     "application_rule", "quarantine_rule", "secured_group_rule",
     "flex_policy_rule", "isolation_rule", "multi_env_isolation_rule",
-    "shared_service_rule",
+    "shared_service_rule", "shared_services_rule",
 )
 SKIP_ALLOW = frozenset(("kTypeAll", "kTypeNone", "ALL", "NONE"))
 TCP_PROTOS = frozenset(("kTCP", "TCP", "3"))
