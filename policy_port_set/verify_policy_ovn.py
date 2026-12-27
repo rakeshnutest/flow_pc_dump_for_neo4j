@@ -106,7 +106,7 @@ COMPONENT_KEYS = (
 RULE_KEYS = (
     "application_rule", "quarantine_rule", "secured_group_rule",
     "flex_policy_rule", "isolation_rule", "multi_env_isolation_rule",
-    "shared_service_rule",
+    "shared_service_rule", "shared_services_rule",
 )
 
 SKIP_ALLOW = frozenset(("kTypeAll", "kTypeNone", "ALL", "NONE"))
@@ -2057,7 +2057,7 @@ def _rule_role(policy_type, rule_kind, action, categories, quar):
         return ""
     if kind in ("isolation_rule", "multi_env_isolation_rule") or ptype in ISOLATION_TYPES:
         return "isolation_drop"
-    if ptype in SHARED_TYPES or kind == "shared_service_rule":
+    if ptype in SHARED_TYPES or kind in ("shared_service_rule", "shared_services_rule"):
         if kind == "secured_group_rule":
             return "ss_intra_deny" if denied else "ss_intra_allow"
         return "ss_allow"
