@@ -64,7 +64,7 @@ COMPONENT_KEYS = (
 RULE_KEYS = (
     "application_rule", "quarantine_rule", "secured_group_rule",
     "flex_policy_rule", "isolation_rule", "multi_env_isolation_rule",
-    "shared_service_rule",
+    "shared_service_rule", "shared_services_rule",
 )
 SKIP_ALLOW = frozenset(("kTypeAll", "kTypeNone", "ALL", "NONE"))
 TCP_PROTOS = frozenset(("kTCP", "TCP", "3"))
@@ -430,7 +430,12 @@ def expand_address_group(ag, fqdn_map=None):
         if mapped:
             out.extend(mapped)
         else:
-            out.append(str(fqdn))
+            # Unresolved FQDN: DNS failed (fns_fqdn_to_ip_info.resolution_error
+            # = dns_fqdn_not_available). Atlas creates address_set with 0 IPs,
+            # not with FQDN string. Do not append FQDN as IP - leave empty
+            # so has_v4/has_v6 defaults correctly and fqdn_mapping shows "fqdn:[]".
+            # Mirrors flow_pc_map.py:_expand_fqdn_details and neo4j_db_insert.get_fqdn_to_ip_mapping.
+            continue
     return list(dict.fromkeys(str(item) for item in out if item))
 
 
